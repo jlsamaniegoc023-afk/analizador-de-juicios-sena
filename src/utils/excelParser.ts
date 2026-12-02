@@ -1052,8 +1052,12 @@ export function analyzeExcelBuffer(
     const key = apr.grupo || 'Sin grupo asignado';
     const current = grupoMap.get(key) || {
       grupo: key,
+      ficha: metadata.ficha || '',
       denominacion: metadata.denominacion || metadata.programa || '',
       modalidadFormacion: metadata.modalidadFormacion || '',
+      estadoFicha: metadata.estadoFicha || '',
+      regional: metadata.regional || '',
+      centro: metadata.centro || '',
       fechaInicio: metadata.fechaInicio || '',
       fechaFin: metadata.fechaFin || '',
       fechaReporte: metadata.fechaReporte || '',
@@ -1261,8 +1265,12 @@ export function validateFichaAndMerge(params: {
     const key = apr.grupo || 'Sin grupo asignado';
     const current = grupoMap.get(key) || {
       grupo: key,
+      ficha: juicios.metadata.ficha || '',
       denominacion: juicios.metadata.denominacion || juicios.metadata.programa || '',
       modalidadFormacion: juicios.metadata.modalidadFormacion || '',
+      estadoFicha: juicios.metadata.estadoFicha || '',
+      regional: juicios.metadata.regional || '',
+      centro: juicios.metadata.centro || '',
       fechaInicio: juicios.metadata.fechaInicio || '',
       fechaFin: juicios.metadata.fechaFin || '',
       fechaReporte: juicios.metadata.fechaReporte || '',
@@ -1643,10 +1651,14 @@ export function consolidateDriveSync(params: {
           : g.grupo;
       const existing = grupoMap.get(gLabel) || {
         grupo: gLabel,
+        ficha: g.ficha || item.juicios.metadata.ficha || '',
         denominacion:
           g.denominacion || item.juicios.metadata.denominacion || item.juicios.metadata.programa || '',
         modalidadFormacion:
           g.modalidadFormacion || item.juicios.metadata.modalidadFormacion || '',
+        estadoFicha: g.estadoFicha || item.juicios.metadata.estadoFicha || '',
+        regional: g.regional || item.juicios.metadata.regional || '',
+        centro: g.centro || item.juicios.metadata.centro || '',
         fechaInicio: g.fechaInicio || item.juicios.metadata.fechaInicio || '',
         fechaFin: g.fechaFin || item.juicios.metadata.fechaFin || '',
         fechaReporte: g.fechaReporte || item.juicios.metadata.fechaReporte || '',
@@ -1926,17 +1938,22 @@ export function crossRostersWithDriveJuicios(params: {
     aprendices.push(item);
 
     const gKey = item.grupo || 'Sin grupo asignado';
+    const gMeta = fichaMetaJuicios?.metadata;
     const gCurrent = grupoMap.get(gKey) || {
       grupo: gKey,
+      ficha: gMeta?.ficha || item.ficha || '',
       denominacion:
-        match?.juicios.metadata.denominacion ||
-        match?.juicios.metadata.programa ||
+        gMeta?.denominacion ||
+        gMeta?.programa ||
         fallbackProg ||
         '',
-      modalidadFormacion: match?.juicios.metadata.modalidadFormacion || '',
-      fechaInicio: match?.juicios.metadata.fechaInicio || '',
-      fechaFin: match?.juicios.metadata.fechaFin || '',
-      fechaReporte: match?.juicios.metadata.fechaReporte || '',
+      modalidadFormacion: gMeta?.modalidadFormacion || '',
+      estadoFicha: gMeta?.estadoFicha || '',
+      regional: gMeta?.regional || '',
+      centro: gMeta?.centro || '',
+      fechaInicio: gMeta?.fechaInicio || '',
+      fechaFin: gMeta?.fechaFin || '',
+      fechaReporte: gMeta?.fechaReporte || '',
       totalAprendices: 0,
       disponibles: 0,
       aprobados: 0,
@@ -1944,23 +1961,35 @@ export function crossRostersWithDriveJuicios(params: {
       porEvaluar: 0,
       totalJuicios: 0,
     };
-    if (!gCurrent.denominacion && (match?.juicios.metadata.denominacion || fallbackProg)) {
+    if (!gCurrent.ficha && (gMeta?.ficha || item.ficha)) {
+      gCurrent.ficha = gMeta?.ficha || item.ficha || '';
+    }
+    if (!gCurrent.denominacion && (gMeta?.denominacion || gMeta?.programa || fallbackProg)) {
       gCurrent.denominacion =
-        match?.juicios.metadata.denominacion ||
-        match?.juicios.metadata.programa ||
+        gMeta?.denominacion ||
+        gMeta?.programa ||
         fallbackProg;
     }
-    if (!gCurrent.modalidadFormacion && match?.juicios.metadata.modalidadFormacion) {
-      gCurrent.modalidadFormacion = match.juicios.metadata.modalidadFormacion;
+    if (!gCurrent.modalidadFormacion && gMeta?.modalidadFormacion) {
+      gCurrent.modalidadFormacion = gMeta.modalidadFormacion;
     }
-    if (!gCurrent.fechaInicio && match?.juicios.metadata.fechaInicio) {
-      gCurrent.fechaInicio = match.juicios.metadata.fechaInicio;
+    if (!gCurrent.estadoFicha && gMeta?.estadoFicha) {
+      gCurrent.estadoFicha = gMeta.estadoFicha;
     }
-    if (!gCurrent.fechaFin && match?.juicios.metadata.fechaFin) {
-      gCurrent.fechaFin = match.juicios.metadata.fechaFin;
+    if (!gCurrent.regional && gMeta?.regional) {
+      gCurrent.regional = gMeta.regional;
     }
-    if (!gCurrent.fechaReporte && match?.juicios.metadata.fechaReporte) {
-      gCurrent.fechaReporte = match.juicios.metadata.fechaReporte;
+    if (!gCurrent.centro && gMeta?.centro) {
+      gCurrent.centro = gMeta.centro;
+    }
+    if (!gCurrent.fechaInicio && gMeta?.fechaInicio) {
+      gCurrent.fechaInicio = gMeta.fechaInicio;
+    }
+    if (!gCurrent.fechaFin && gMeta?.fechaFin) {
+      gCurrent.fechaFin = gMeta.fechaFin;
+    }
+    if (!gCurrent.fechaReporte && gMeta?.fechaReporte) {
+      gCurrent.fechaReporte = gMeta.fechaReporte;
     }
     gCurrent.totalAprendices++;
     if (item.esDisponible) gCurrent.disponibles++;

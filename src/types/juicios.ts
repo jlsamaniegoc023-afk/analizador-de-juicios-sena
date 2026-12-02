@@ -108,8 +108,12 @@ export interface CompetenciaResumen {
 
 export interface GrupoResumen {
   grupo: string;
+  ficha?: string;
   denominacion?: string;
   modalidadFormacion?: string;
+  estadoFicha?: string;
+  regional?: string;
+  centro?: string;
   fechaInicio?: string;
   fechaFin?: string;
   fechaReporte?: string;
