@@ -69,8 +69,12 @@ function isSpreadsheetFile(name: string, mimeType: string): boolean {
   return /\.(xlsx|xls|csv)$/i.test(name);
 }
 
-export function parseEmbeddedFolderHtml(html: string): PublicDriveFile[] {
+export function parseEmbeddedFolderHtml(html: string): {
+  files: PublicDriveFile[];
+  subfolders: Array<{ id: string; name: string }>;
+} {
   const files: PublicDriveFile[] = [];
+  const subfolders: Array<{ id: string; name: string }> = [];
   const seen = new Set<string>();
 
   const parts = html.split('<div class="flip-entry"');
@@ -85,6 +89,17 @@ export function parseEmbeddedFolderHtml(html: string): PublicDriveFile[] {
 
     const name = decodeHtmlEntities(titleMatch[1].replace(/<[^>]+>/g, ''));
     if (!name) continue;
+
+    const isFolder =
+      chunk.includes('/drive/folders/') ||
+      chunk.includes('folder_icon') ||
+      chunk.includes('application/vnd.google-apps.folder');
+
+    if (isFolder) {
+      seen.add(id);
+      subfolders.push({ id, name });
+      continue;
+    }
 
     const modMatch = chunk.match(
       /<div class="flip-entry-last-modified"><div>([\s\S]*?)<\/div><\/div>/
@@ -106,10 +121,10 @@ export function parseEmbeddedFolderHtml(html: string): PublicDriveFile[] {
     });
   }
 
-  return files;
+  return { files, subfolders };
 }
 
-export async function fetchDriveFolderFiles(folderId: string): Promise<PublicDriveFile[]> {
+async function fetchSingleFolderHtml(folderId: string): Promise<string> {
   if (!DRIVE_ID_REGEX.test(folderId)) {
     throw new DriveProxyError('ID de carpeta de Google Drive inválido.', 400);
   }
@@ -148,7 +163,32 @@ export async function fetchDriveFolderFiles(folderId: string): Promise<PublicDri
     );
   }
 
-  return parseEmbeddedFolderHtml(html);
+  return html;
+}
+
+export async function fetchDriveFolderFiles(folderId: string): Promise<PublicDriveFile[]> {
+  const html = await fetchSingleFolderHtml(folderId);
+  const { files, subfolders } = parseEmbeddedFolderHtml(html);
+
+  if (subfolders.length > 0) {
+    const seenIds = new Set(files.map((f) => f.id));
+    const maxSubfolders = subfolders.slice(0, 6);
+    const subResults = await Promise.allSettled(
+      maxSubfolders.map((sub) => fetchSingleFolderHtml(sub.id))
+    );
+    for (const res of subResults) {
+      if (res.status !== 'fulfilled') continue;
+      const parsedSub = parseEmbeddedFolderHtml(res.value);
+      for (const f of parsedSub.files) {
+        if (!seenIds.has(f.id)) {
+          seenIds.add(f.id);
+          files.push(f);
+        }
+      }
+    }
+  }
+
+  return files;
 }
 
 export async function fetchDriveFileBuffer(fileId: string, mimeType = ''): Promise<Buffer> {

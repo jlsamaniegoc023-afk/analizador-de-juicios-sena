@@ -1,13 +1,18 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Calendar,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ExternalLink,
   FileDown,
+  FolderOpen,
+  RefreshCw,
   RotateCcw,
   Search,
   UserCheck,
+  UserX,
   Users,
 } from 'lucide-react';
 import type {
@@ -17,11 +22,23 @@ import type {
   JuicioRow,
 } from '../types/juicios';
 import { generateFichaExecutivePdf } from '../utils/fichaPdfReport';
+import {
+  InasistenciasModal,
+  type InasistenciasModalSubject,
+} from './InasistenciasModal';
 
 interface CompetencyMatrixProps {
   competencias: CompetenciaResumen[];
   grupos: GrupoResumen[];
   aprendices: AprendizResumen[];
+  inasistenciasDriveUrl?: string;
+  onChangeInasistenciasDriveUrl?: (url: string) => void;
+  mainDriveUrl?: string;
+  isSyncingInasistencias?: boolean;
+  inasistenciasSyncError?: string | null;
+  totalInasistenciasGlobal?: number;
+  onSyncInasistenciasDrive?: () => void;
+  onOpenInasistenciasTab?: (filterQuery?: string) => void;
 }
 
 interface InstructorEvalSummary {
@@ -122,18 +139,30 @@ export function CompetencyMatrix({
   competencias,
   grupos,
   aprendices,
+  inasistenciasDriveUrl = '',
+  onChangeInasistenciasDriveUrl,
+  mainDriveUrl = '',
+  isSyncingInasistencias = false,
+  inasistenciasSyncError = null,
+  totalInasistenciasGlobal = 0,
+  onSyncInasistenciasDrive,
+  onOpenInasistenciasTab,
 }: CompetencyMatrixProps) {
   const [selectedGrupoKey, setSelectedGrupoKey] = useState<string | null>(null);
   const [detailMode, setDetailMode] = useState<'competencias' | 'aprendices'>('competencias');
   const [expandedCompetencia, setExpandedCompetencia] = useState<string | null>(null);
   const [expandedAprendizDoc, setExpandedAprendizDoc] = useState<string | null>(null);
+  const [modalInasistencias, setModalInasistencias] =
+    useState<InasistenciasModalSubject | null>(null);
   const [aprendizSearch, setAprendizSearch] = useState('');
   const [aprendizFilter, setAprendizFilter] = useState<
-    'todos' | 'disponibles' | 'no_aprobados' | 'por_evaluar'
+    'todos' | 'disponibles' | 'no_aprobados' | 'por_evaluar' | 'con_inasistencias'
   >('todos');
   const [estadoAprendizFilter, setEstadoAprendizFilter] = useState<string>('ALL');
+  const [showDriveUrlConfig, setShowDriveUrlConfig] = useState<boolean>(false);
   const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
   const aprendicesSectionRef = useRef<HTMLDivElement | null>(null);
+  const hasAutoSyncedInAprendizModeRef = useRef(false);
 
   const selectedGrupo = useMemo(
     () => (selectedGrupoKey ? grupos.find((g) => g.grupo === selectedGrupoKey) ?? null : null),
@@ -141,9 +170,27 @@ export function CompetencyMatrix({
   );
 
   const selectedAprendices = useMemo(() => {
-    if (!selectedGrupo) return [];
+    if (!selectedGrupo) return aprendices;
     return aprendices.filter((apr) => matchesSelectedGrupo(apr, selectedGrupo.grupo));
   }, [aprendices, selectedGrupo]);
+
+  useEffect(() => {
+    if (
+      detailMode === 'aprendices' &&
+      !hasAutoSyncedInAprendizModeRef.current &&
+      onSyncInasistenciasDrive &&
+      !isSyncingInasistencias &&
+      totalInasistenciasGlobal === 0
+    ) {
+      hasAutoSyncedInAprendizModeRef.current = true;
+      onSyncInasistenciasDrive();
+    }
+  }, [
+    detailMode,
+    onSyncInasistenciasDrive,
+    isSyncingInasistencias,
+    totalInasistenciasGlobal,
+  ]);
 
   const selectedCompetencias = useMemo<CompetenciaConInstructores[]>(() => {
     if (!selectedGrupo) return [];
@@ -209,7 +256,6 @@ export function CompetencyMatrix({
   }, [selectedGrupo, selectedAprendices]);
 
   const estadoCounts = useMemo(() => {
-    if (!selectedGrupo) return [];
     const map = new Map<string, number>();
     for (const apr of selectedAprendices) {
       const estado = (apr.estadoAprendiz || 'Sin estado').trim() || 'Sin estado';
@@ -218,7 +264,7 @@ export function CompetencyMatrix({
     return Array.from(map.entries())
       .map(([estado, count]) => ({ estado, count }))
       .sort((a, b) => b.count - a.count || a.estado.localeCompare(b.estado, 'es'));
-  }, [selectedGrupo, selectedAprendices]);
+  }, [selectedAprendices]);
 
   const filteredSelectedAprendices = useMemo(() => {
     const q = aprendizSearch.trim().toLowerCase();
@@ -226,6 +272,9 @@ export function CompetencyMatrix({
       if (aprendizFilter === 'disponibles' && !apr.esDisponible) return false;
       if (aprendizFilter === 'no_aprobados' && apr.noAprobados === 0) return false;
       if (aprendizFilter === 'por_evaluar' && apr.porEvaluar === 0) return false;
+      if (aprendizFilter === 'con_inasistencias' && (apr.inasistenciasCount ?? 0) === 0) {
+        return false;
+      }
       if (
         estadoAprendizFilter !== 'ALL' &&
         ((apr.estadoAprendiz || 'Sin estado').trim() || 'Sin estado') !== estadoAprendizFilter
@@ -235,10 +284,24 @@ export function CompetencyMatrix({
       if (!q) return true;
       return (
         apr.nombreCompleto.toLowerCase().includes(q) ||
-        apr.numeroDocumento.toLowerCase().includes(q)
+        apr.numeroDocumento.toLowerCase().includes(q) ||
+        (apr.ficha && apr.ficha.toLowerCase().includes(q))
       );
     });
   }, [selectedAprendices, aprendizSearch, aprendizFilter, estadoAprendizFilter]);
+
+  const scopeInasistenciasStats = useMemo(() => {
+    let totalReportadas = 0;
+    let aprendicesConInasistencia = 0;
+    for (const apr of selectedAprendices) {
+      const count = apr.inasistenciasCount ?? 0;
+      if (count > 0) {
+        aprendicesConInasistencia++;
+        totalReportadas += count;
+      }
+    }
+    return { totalReportadas, aprendicesConInasistencia };
+  }, [selectedAprendices]);
 
   const handleSelectFicha = (grupoKey: string) => {
     setSelectedGrupoKey((prev) => (prev === grupoKey ? null : grupoKey));
@@ -480,35 +543,37 @@ export function CompetencyMatrix({
             )}
           </div>
 
-          {selectedGrupo ? (
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
-                <button
-                  type="button"
-                  onClick={() => setDetailMode('competencias')}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                    detailMode === 'competencias'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  <UserCheck className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Por Competencias ({selectedCompetencias.length})</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDetailMode('aprendices')}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                    detailMode === 'aprendices'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  <Users className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Por Aprendiz ({selectedAprendices.length})</span>
-                </button>
-              </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
+              <button
+                type="button"
+                onClick={() => setDetailMode('competencias')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                  detailMode === 'competencias'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <UserCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>
+                  Por Competencias ({selectedGrupo ? selectedCompetencias.length : competencias.length})
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setDetailMode('aprendices')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                  detailMode === 'aprendices'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Users className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Por Aprendiz ({selectedAprendices.length})</span>
+              </button>
+            </div>
 
+            {selectedGrupo ? (
               <button
                 type="button"
                 onClick={handleDownloadPdf}
@@ -519,9 +584,7 @@ export function CompetencyMatrix({
                 <FileDown className="w-3.5 h-3.5" aria-hidden="true" />
                 <span>{isGeneratingPdf ? 'Generando PDF...' : 'Descargar Reporte PDF'}</span>
               </button>
-            </div>
-          ) : (
-            <div className="shrink-0">
+            ) : (
               <button
                 type="button"
                 disabled
@@ -531,8 +594,8 @@ export function CompetencyMatrix({
                 <FileDown className="w-3.5 h-3.5" aria-hidden="true" />
                 <span>Descargar Reporte PDF</span>
               </button>
-            </div>
-          )}
+            )}
+          </div>
         </div>
 
         {/* Additional Date Information: Fecha Inicio, Fecha Fin, Fecha del Reporte (SOFIA Plus) */}
@@ -661,9 +724,121 @@ export function CompetencyMatrix({
           </div>
         )}
 
-        {/* Selected Ficha: View by Apprentice */}
-        {selectedGrupo && detailMode === 'aprendices' && (
+        {/* View by Apprentice (works both for selected Ficha or consolidated across all loaded Fichas) */}
+        {detailMode === 'aprendices' && (
           <div ref={aprendicesSectionRef} className="space-y-4 scroll-mt-20">
+            {/* Inasistencias Drive Sync Banner */}
+            <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <div className="w-8 h-8 rounded-lg bg-amber-50 border border-amber-200 text-amber-700 flex items-center justify-center shrink-0 mt-0.5">
+                    <UserX className="w-4 h-4" aria-hidden="true" />
+                  </div>
+                  <div className="space-y-0.5">
+                    <div className="text-xs font-semibold text-slate-900">
+                      Inasistencias Reportadas (Sincronización con Drive)
+                    </div>
+                    <p className="text-xs text-slate-600">
+                      {scopeInasistenciasStats.totalReportadas > 0 ? (
+                        <>
+                          Se encontraron{' '}
+                          <strong className="font-mono tabular-nums text-red-700">
+                            {scopeInasistenciasStats.totalReportadas}
+                          </strong>{' '}
+                          inasistencia(s) reportada(s) en{' '}
+                          <strong className="font-mono tabular-nums text-slate-900">
+                            {scopeInasistenciasStats.aprendicesConInasistencia}
+                          </strong>{' '}
+                          aprendiz(ces) de esta vista.
+                        </>
+                      ) : (
+                        'Sincroniza con Google Drive para consultar las inasistencias reportadas por cada aprendiz.'
+                      )}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {onChangeInasistenciasDriveUrl && (
+                    <button
+                      type="button"
+                      onClick={() => setShowDriveUrlConfig((prev) => !prev)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
+                      <span>{showDriveUrlConfig ? 'Ocultar enlace Drive' : 'Enlace Drive Inasistencias'}</span>
+                    </button>
+                  )}
+
+                  {onSyncInasistenciasDrive && (
+                    <button
+                      type="button"
+                      onClick={onSyncInasistenciasDrive}
+                      disabled={isSyncingInasistencias}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-lg transition-colors cursor-pointer"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${isSyncingInasistencias ? 'animate-spin' : ''}`}
+                        aria-hidden="true"
+                      />
+                      <span>
+                        {isSyncingInasistencias ? 'Sincronizando Drive...' : 'Sincronizar Drive'}
+                      </span>
+                    </button>
+                  )}
+
+                  {onOpenInasistenciasTab && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenInasistenciasTab(
+                          aprendizSearch.trim() || selectedGrupo?.ficha || ''
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-lg transition-colors cursor-pointer"
+                    >
+                      <span>Abrir pestaña Inasistencias</span>
+                      <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {showDriveUrlConfig && onChangeInasistenciasDriveUrl && (
+                <div className="pt-2 border-t border-slate-100 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                  <input
+                    type="url"
+                    value={inasistenciasDriveUrl}
+                    onChange={(e) => onChangeInasistenciasDriveUrl(e.target.value)}
+                    placeholder={
+                      mainDriveUrl || 'Pega el enlace de carpeta de Drive o Google Sheets de inasistencias...'
+                    }
+                    className="flex-1 px-3 py-1.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-slate-900"
+                  />
+                  {onSyncInasistenciasDrive && (
+                    <button
+                      type="button"
+                      onClick={onSyncInasistenciasDrive}
+                      disabled={isSyncingInasistencias}
+                      className="px-3.5 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 rounded-lg cursor-pointer whitespace-nowrap"
+                    >
+                      Leer enlace Drive
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {inasistenciasSyncError && (
+                <div
+                  role="alert"
+                  className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800 flex items-start gap-2"
+                >
+                  <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
+                  <span>{inasistenciasSyncError}</span>
+                </div>
+              )}
+            </div>
+
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 flex-1">
                 <div className="relative flex-1 max-w-md">
@@ -675,7 +850,7 @@ export function CompetencyMatrix({
                     type="search"
                     value={aprendizSearch}
                     onChange={(e) => setAprendizSearch(e.target.value)}
-                    placeholder="Buscar aprendiz de esta ficha por nombre o documento..."
+                    placeholder="Buscar aprendiz por nombre, documento o ficha..."
                     className="w-full pl-9 pr-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-slate-900"
                   />
                 </div>
@@ -703,6 +878,10 @@ export function CompetencyMatrix({
                 {(
                   [
                     { id: 'todos', label: `Todos (${selectedAprendices.length})` },
+                    {
+                      id: 'con_inasistencias',
+                      label: `Con Inasistencias (${selectedAprendices.filter((a) => (a.inasistenciasCount ?? 0) > 0).length})`,
+                    },
                     {
                       id: 'disponibles',
                       label: `Disponibles (${selectedAprendices.filter((a) => a.esDisponible).length})`,
@@ -735,7 +914,9 @@ export function CompetencyMatrix({
 
             {filteredSelectedAprendices.length === 0 ? (
               <div className="bg-white border border-slate-200 rounded-xl p-8 text-center text-sm text-slate-500">
-                No hay aprendices que coincidan con el filtro en la Ficha {selectedGrupo.grupo}.
+                {selectedGrupo
+                  ? `No hay aprendices que coincidan con el filtro en la Ficha ${selectedGrupo.grupo}.`
+                  : 'No hay aprendices que coincidan con el filtro seleccionado.'}
               </div>
             ) : (
               <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
@@ -744,6 +925,7 @@ export function CompetencyMatrix({
                     <tr className="border-b border-slate-200 text-xs font-medium text-slate-500 bg-slate-50/70">
                       <th className="py-3 px-4">Aprendiz</th>
                       <th className="py-3 px-4">Instructores que evaluaron (Aprobado / No Aprobado)</th>
+                      <th className="py-3 px-4 text-right whitespace-nowrap">Inasistencias</th>
                       <th className="py-3 px-4 text-right whitespace-nowrap">Aprobados</th>
                       <th className="py-3 px-4 text-right whitespace-nowrap">No Aprobados</th>
                       <th className="py-3 px-4 text-right whitespace-nowrap">Por Evaluar</th>
@@ -751,8 +933,8 @@ export function CompetencyMatrix({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-sm">
-                    {filteredSelectedAprendices.map((apr) => {
-                      const rowKey = `${apr.numeroDocumento}-${apr.grupo}`;
+                    {filteredSelectedAprendices.slice(0, 150).map((apr) => {
+                      const rowKey = `${apr.numeroDocumento}-${apr.grupo}-${apr.ficha || ''}`;
                       const isExpanded = expandedAprendizDoc === rowKey;
                       const competenciasConInstructores = groupCompetenciasConInstructores(apr.juicios);
                       const total = Math.max(apr.totalJuicios, 1);
@@ -765,6 +947,7 @@ export function CompetencyMatrix({
                         <AprendizSelectedRow
                           key={rowKey}
                           apr={apr}
+                          showFicha={!selectedGrupo}
                           competenciasConInstructores={competenciasConInstructores}
                           pctA={pctA}
                           pctP={pctP}
@@ -774,18 +957,35 @@ export function CompetencyMatrix({
                           onToggle={() =>
                             setExpandedAprendizDoc((prev) => (prev === rowKey ? null : rowKey))
                           }
+                          onOpenInasistenciasModal={() =>
+                            setModalInasistencias({
+                              nombreCompleto: apr.nombreCompleto,
+                              tipoDocumento: apr.tipoDocumento,
+                              numeroDocumento: apr.numeroDocumento,
+                              estadoAprendiz: apr.estadoAprendiz,
+                              ficha: apr.ficha,
+                              programa: apr.programaFormacion || apr.perfil.especialidad,
+                              registros: apr.inasistencias ?? [],
+                            })
+                          }
+                          onOpenInasistenciasTab={onOpenInasistenciasTab}
                         />
                       );
                     })}
                   </tbody>
                 </table>
+                {filteredSelectedAprendices.length > 150 && (
+                  <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 text-xs text-slate-500">
+                    Mostrando los primeros 150 de {filteredSelectedAprendices.length} aprendices. Usa el buscador o selecciona una ficha arriba para acotar los resultados.
+                  </div>
+                )}
               </div>
             )}
           </div>
         )}
 
         {/* Default Consolidated Competencies View (when no Ficha is selected) */}
-        {!selectedGrupo && (
+        {!selectedGrupo && detailMode === 'competencias' && (
           <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
@@ -850,6 +1050,12 @@ export function CompetencyMatrix({
           </div>
         )}
       </section>
+
+      <InasistenciasModal
+        subject={modalInasistencias}
+        onClose={() => setModalInasistencias(null)}
+        onOpenInasistenciasTab={onOpenInasistenciasTab}
+      />
     </div>
   );
 }
@@ -1037,6 +1243,7 @@ function CompetencySelectedRow({
 
 function AprendizSelectedRow({
   apr,
+  showFicha,
   competenciasConInstructores,
   pctA,
   pctP,
@@ -1044,8 +1251,11 @@ function AprendizSelectedRow({
   avancePct,
   isExpanded,
   onToggle,
+  onOpenInasistenciasModal,
+  onOpenInasistenciasTab,
 }: {
   apr: AprendizResumen;
+  showFicha: boolean;
   competenciasConInstructores: CompetenciaPorAprendizItem[];
   pctA: number;
   pctP: number;
@@ -1053,11 +1263,16 @@ function AprendizSelectedRow({
   avancePct: number;
   isExpanded: boolean;
   onToggle: () => void;
+  onOpenInasistenciasModal: () => void;
+  onOpenInasistenciasTab?: (filterQuery?: string) => void;
 }) {
   const orderedJuicios = [...apr.juicios].sort((a, b) => {
     if (a.esEtapaPractica !== b.esEtapaPractica) return a.esEtapaPractica ? 1 : -1;
     return a.competencia.localeCompare(b.competencia, 'es', { numeric: true });
   });
+  const inasistenciasList = apr.inasistencias ?? [];
+  const inasistenciasCount = apr.inasistenciasCount ?? 0;
+  const inasistenciasHoras = apr.inasistenciasHoras ?? 0;
 
   return (
     <>
@@ -1095,9 +1310,19 @@ function AprendizSelectedRow({
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>{apr.estadoAprendiz}</span>
+                {showFicha && (apr.ficha || apr.grupo) && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums font-medium text-slate-700">
+                      {apr.ficha ? `Ficha ${apr.ficha}` : apr.grupo}
+                    </span>
+                  </>
+                )}
               </div>
               <div className="mt-0.5 text-[11px] text-slate-400">
-                {isExpanded ? 'Ocultar competencias y juicios' : 'Ver competencias y evaluadores'}
+                {isExpanded
+                  ? 'Ocultar inasistencias, competencias y juicios'
+                  : 'Ver inasistencias reportadas, competencias y evaluadores'}
               </div>
             </div>
           </button>
@@ -1153,6 +1378,27 @@ function AprendizSelectedRow({
             </div>
           )}
         </td>
+        <td className="py-3 px-4 text-right whitespace-nowrap">
+          {inasistenciasCount > 0 ? (
+            <div className="inline-flex flex-col items-end gap-0.5">
+              <button
+                type="button"
+                onClick={onOpenInasistenciasModal}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-50 border border-red-200 text-xs font-mono font-bold tabular-nums text-red-700 hover:bg-red-100 cursor-pointer"
+                title="Abrir detalle de inasistencias reportadas en ventana emergente"
+              >
+                <span>{inasistenciasCount}</span>
+              </button>
+              {inasistenciasHoras > 0 && (
+                <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                  {inasistenciasHoras} h
+                </span>
+              )}
+            </div>
+          ) : (
+            <span className="font-mono tabular-nums text-slate-400">0</span>
+          )}
+        </td>
         <td className="py-3 px-4 text-right font-mono tabular-nums text-emerald-700 font-medium">
           {apr.aprobados}
         </td>
@@ -1189,7 +1435,145 @@ function AprendizSelectedRow({
 
       {isExpanded && (
         <tr className="bg-slate-50/70">
-          <td colSpan={6} className="px-4 py-3 border-t border-slate-100">
+          <td colSpan={7} className="px-4 py-3 border-t border-slate-100 space-y-3">
+            {/* Inasistencias Reportadas del Aprendiz */}
+            <div className="border border-slate-200 rounded-lg bg-white p-3.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <UserX
+                    className={`w-4 h-4 ${inasistenciasCount > 0 ? 'text-red-600' : 'text-slate-400'}`}
+                    aria-hidden="true"
+                  />
+                  <span className="font-semibold text-slate-900">
+                    Inasistencias Reportadas en Drive:
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded font-mono tabular-nums font-bold ${
+                      inasistenciasCount > 0
+                        ? 'bg-red-50 text-red-700 border border-red-200'
+                        : 'bg-slate-100 text-slate-600'
+                    }`}
+                  >
+                    {inasistenciasCount} inasistencia(s)
+                  </span>
+                  {inasistenciasHoras > 0 && (
+                    <span className="text-[11px] font-mono tabular-nums text-slate-600">
+                      ({inasistenciasHoras} horas)
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {inasistenciasCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={onOpenInasistenciasModal}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-[#00304D] bg-slate-100 border border-slate-200 hover:bg-slate-200/70 rounded-md transition-colors cursor-pointer"
+                    >
+                      <span>Ver en ventana emergente</span>
+                    </button>
+                  )}
+                  {onOpenInasistenciasTab && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenInasistenciasTab(apr.numeroDocumento || apr.nombreCompleto)
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-md transition-colors cursor-pointer"
+                    >
+                      <span>Ver en pestaña Inasistencias</span>
+                      <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {inasistenciasList.length > 0 ? (
+                <div className="border border-slate-200 rounded-lg overflow-x-auto max-h-60 overflow-y-auto">
+                  <table className="w-full text-left text-xs border-separate border-spacing-0">
+                    <thead>
+                      <tr className="text-slate-500 font-medium">
+                        <th className="sticky top-0 bg-slate-50 border-b border-slate-200 py-2 px-3 whitespace-nowrap">
+                          Fecha
+                        </th>
+                        <th className="sticky top-0 bg-slate-50 border-b border-slate-200 py-2 px-3">
+                          Competencia / Temática
+                        </th>
+                        <th className="sticky top-0 bg-slate-50 border-b border-slate-200 py-2 px-3">
+                          Instructor que reporta
+                        </th>
+                        <th className="sticky top-0 bg-slate-50 border-b border-slate-200 py-2 px-3 text-right whitespace-nowrap">
+                          Cant. / Horas
+                        </th>
+                        <th className="sticky top-0 bg-slate-50 border-b border-slate-200 py-2 px-3">
+                          Justificación y Motivo
+                        </th>
+                        <th className="sticky top-0 bg-slate-50 border-b border-slate-200 py-2 px-3">
+                          Información Pertinente
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {inasistenciasList.map((ina) => {
+                        const extras = Object.entries(ina.extraFields);
+                        return (
+                          <tr key={ina.id} className="align-top">
+                            <td className="py-2 px-3 font-mono tabular-nums font-medium text-slate-900 whitespace-nowrap">
+                              {ina.fechaFin && ina.fechaFin !== ina.fechaInasistencia
+                                ? `${ina.fechaInasistencia} – ${ina.fechaFin}`
+                                : ina.fechaInasistencia || 'Sin fecha'}
+                            </td>
+                            <td className="py-2 px-3 text-slate-700 max-w-xs">
+                              {ina.competencia || '—'}
+                            </td>
+                            <td className="py-2 px-3 text-slate-700">
+                              {ina.instructor || 'Sin registrar'}
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                              <span className="font-semibold text-red-700">{ina.cantidad}</span>
+                              {ina.horas !== null && (
+                                <span className="text-[11px] text-slate-500 ml-1">
+                                  ({ina.horas} h)
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2 px-3 max-w-xs space-y-0.5">
+                              {ina.estadoJustificacion && (
+                                <span className="inline-block px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[11px] font-medium text-slate-800 mr-1.5">
+                                  {ina.estadoJustificacion}
+                                </span>
+                              )}
+                              <span className="text-slate-700">
+                                {ina.motivo || (!ina.estadoJustificacion ? 'Sin observaciones' : '')}
+                              </span>
+                            </td>
+                            <td className="py-2 px-3 text-[11px] text-slate-600 space-y-0.5 max-w-xs">
+                              {(ina.jornada || ina.ambiente) && (
+                                <div>{[ina.jornada, ina.ambiente].filter(Boolean).join(' · ')}</div>
+                              )}
+                              {extras.map(([k, v]) => (
+                                <div key={k}>
+                                  <span className="font-medium text-slate-700">{k}:</span> {v}
+                                </div>
+                              ))}
+                              <div className="text-slate-400 truncate" title={ina.archivoOrigen}>
+                                {ina.archivoOrigen}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <p className="text-xs text-slate-500">
+                  No se registran inasistencias para este aprendiz en los reportes sincronizados de Drive.
+                </p>
+              )}
+            </div>
+
+            {/* Juicios de Evaluación del Aprendiz */}
             {orderedJuicios.length === 0 ? (
               <div className="text-xs text-slate-500 py-2">
                 {apr.razonDisponibilidad || 'Sin juicios de evaluación registrados.'}

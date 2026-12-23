@@ -10,6 +10,8 @@ import type {
   FichaMetadata,
   FichaValidationResult,
   GrupoResumen,
+  InasistenciaRecord,
+  InasistenciasAnalysisResult,
   JuicioEstado,
   JuicioRow,
   SheetParseConfig,
@@ -213,9 +215,100 @@ function detectColumnMapping(
       useSofiaFallbacks ? 7 : -1
     ),
     grupo,
-    fechaJuicio: findCol([/FECHA.*JUICIO/, /FECHA.*EVAL/], -1),
+    fechaJuicio: findCol(
+      [/FECHA.*JUICIO/, /FECHA.*EVAL/, /FECHA.*HORA/, /FECHA.*REGISTRO/],
+      -1
+    ),
     funcionario: findCol([/FUNCIONARIO/, /INSTRUCTOR/, /EVALUADOR/], -1),
   };
+}
+
+function parseJudgmentDateTimestamp(
+  rawValue: unknown
+): { timestamp: number; displayDate: string } | null {
+  if (rawValue === null || rawValue === undefined || rawValue === '') return null;
+
+  if (rawValue instanceof Date) {
+    if (Number.isNaN(rawValue.getTime())) return null;
+    const displayDate = rawValue.toLocaleDateString('es-CO', {
+      timeZone: 'UTC',
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+    });
+    return { timestamp: rawValue.getTime(), displayDate };
+  }
+
+  if (typeof rawValue === 'number' && Number.isFinite(rawValue)) {
+    if (rawValue > 20000 && rawValue < 80000) {
+      const utcMs = Date.UTC(1899, 11, 30) + rawValue * 86400000;
+      const d = new Date(utcMs);
+      if (!Number.isNaN(d.getTime())) {
+        const displayDate = d.toLocaleDateString('es-CO', {
+          timeZone: 'UTC',
+          day: '2-digit',
+          month: '2-digit',
+          year: 'numeric',
+        });
+        return { timestamp: utcMs, displayDate };
+      }
+    }
+    return null;
+  }
+
+  const text = cleanCellValue(rawValue);
+  if (!text) return null;
+
+  // Match DD/MM/YYYY or DD-MM-YYYY with optional HH:mm(:ss) and AM/PM
+  const dmyMatch = text.match(
+    /^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(AM|PM|A\.?\s*M\.?|P\.?\s*M\.?))?)?$/i
+  );
+  if (dmyMatch) {
+    let day = Number(dmyMatch[1]);
+    let month = Number(dmyMatch[2]);
+    let year = Number(dmyMatch[3]);
+    if (year < 100) year += 2000;
+    if (month > 12 && day <= 12) {
+      const tmp = day;
+      day = month;
+      month = tmp;
+    }
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31 && year >= 1990 && year <= 2100) {
+      let hours = dmyMatch[4] ? Number(dmyMatch[4]) : 0;
+      const mins = dmyMatch[5] ? Number(dmyMatch[5]) : 0;
+      const secs = dmyMatch[6] ? Number(dmyMatch[6]) : 0;
+      const meridiem = (dmyMatch[7] || '').toUpperCase().replace(/[\s.]/g, '');
+      if (meridiem === 'PM' && hours < 12) hours += 12;
+      if (meridiem === 'AM' && hours === 12) hours = 0;
+      const ts = Date.UTC(year, month - 1, day, hours, mins, secs);
+      if (!Number.isNaN(ts)) {
+        const displayDate = `${String(day).padStart(2, '0')}/${String(month).padStart(2, '0')}/${year}`;
+        return { timestamp: ts, displayDate };
+      }
+    }
+  }
+
+  // Match YYYY-MM-DD or YYYY/MM/DD with optional time
+  const ymdMatch = text.match(
+    /^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})(?:[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/
+  );
+  if (ymdMatch) {
+    const year = Number(ymdMatch[1]);
+    const month = Number(ymdMatch[2]);
+    const day = Number(ymdMatch[3]);
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31 && year >= 1990 && year <= 2100) {
+      const hours = ymdMatch[4] ? Number(ymdMatch[4]) : 0;
+      const mins = ymdMatch[5] ? Number(ymdMatch[5]) : 0;
+      const secs = ymdMatch[6] ? Number(ymdMatch[6]) : 0;
+      const ts = Date.UTC(year, month - 1, day, hours, mins, secs);
+      if (!Number.isNaN(ts)) {
+        const displayDate = `${String(day).padStart(2, '0')}/${String(month).padStart(2, '0')}/${year}`;
+        return { timestamp: ts, displayDate };
+      }
+    }
+  }
+
+  return null;
 }
 
 function extractTopMetadata(
@@ -248,7 +341,7 @@ function extractTopMetadata(
       const norm = normalizeText(cell);
 
       const nextValue = (() => {
-        for (let nc = c + 1; nc < Math.min(row.length, c + 6); nc++) {
+        for (let nc = c + 1; nc < Math.min(row.length, c + 12); nc++) {
           const v = cleanCellValue(row[nc]);
           if (v) return v;
         }
@@ -256,11 +349,21 @@ function extractTopMetadata(
       })();
 
       if (
-        norm.includes('FICHA DE CARACTERIZACION') ||
-        norm.startsWith('FICHA:') ||
-        norm === 'FICHA' ||
-        norm.includes('NUMERO DE FICHA') ||
-        norm.includes('CODIGO FICHA')
+        (norm.includes('ESTADO DE LA FICHA') || norm.includes('ESTADO FICHA')) &&
+        r < headerRowIndex
+      ) {
+        const val = cell.includes(':')
+          ? cell.split(':').slice(1).join(':').trim() || nextValue
+          : nextValue;
+        if (val) estadoFicha = val;
+      } else if (
+        !norm.includes('ESTADO') &&
+        !norm.includes('FECHA') &&
+        (norm.includes('FICHA DE CARACTERIZACION') ||
+          norm.startsWith('FICHA:') ||
+          norm === 'FICHA' ||
+          norm.includes('NUMERO DE FICHA') ||
+          norm.includes('CODIGO FICHA'))
       ) {
         const inlineVal = cell.includes(':') ? cell.split(':').slice(1).join(':').trim() : '';
         const rawVal = inlineVal || nextValue;
@@ -884,6 +987,29 @@ export function analyzeExcelBuffer(
     partialConfig?.grupoColIndex !== undefined ? partialConfig.grupoColIndex : null;
 
   const mapping = detectColumnMapping(headers, documentoColIndex, grupoColIndex);
+  // If fechaJuicio header wasn't matched, check Column J (index 9) for date values
+  if (
+    mapping.fechaJuicio === -1 &&
+    maxCols > 9 &&
+    mapping.funcionario !== 9 &&
+    mapping.competencia !== 9 &&
+    mapping.juicio !== 9 &&
+    mapping.resultadoAprendizaje !== 9
+  ) {
+    let dateHits = 0;
+    const sampleEnd = Math.min(rows.length, headerRowIndex + 40);
+    for (let sr = headerRowIndex + 1; sr < sampleEnd; sr++) {
+      const cellVal = (rows[sr] || [])[9];
+      if (parseJudgmentDateTimestamp(cellVal)) {
+        dateHits++;
+        if (dateHits >= 1) break;
+      }
+    }
+    if (dateHits > 0) {
+      mapping.fechaJuicio = 9;
+    }
+  }
+
   const metadata = extractTopMetadata(rows, headerRowIndex, fileName, sheetName);
   const secondaryRoster = extractSecondaryRoster(workbook, sheetName);
 
@@ -931,6 +1057,8 @@ export function analyzeExcelBuffer(
   ]);
 
   const parsedRows: JuicioRow[] = [];
+  let maxJudgmentTs = -1;
+  let maxJudgmentDateStr = '';
 
   for (let r = headerRowIndex + 1; r < rows.length; r++) {
     const row = rows[r] || [];
@@ -963,6 +1091,17 @@ export function analyzeExcelBuffer(
         ? cleanCellValue(row[mapping.grupo])
         : metadata.grupoGeneral || metadata.ficha;
 
+    const rawFechaCell = mapping.fechaJuicio >= 0 ? row[mapping.fechaJuicio] : undefined;
+    const fechaJuicio = mapping.fechaJuicio >= 0 ? cleanCellValue(rawFechaCell) : '';
+
+    const parsedDate =
+      parseJudgmentDateTimestamp(rawFechaCell) ??
+      (maxCols > 9 && mapping.fechaJuicio !== 9 ? parseJudgmentDateTimestamp(row[9]) : null);
+    if (parsedDate && parsedDate.timestamp > maxJudgmentTs) {
+      maxJudgmentTs = parsedDate.timestamp;
+      maxJudgmentDateStr = parsedDate.displayDate;
+    }
+
     parsedRows.push({
       rowNumber: r + 1,
       tipoDocumento: mapping.tipoDocumento >= 0 ? cleanCellValue(row[mapping.tipoDocumento]) : '',
@@ -975,12 +1114,16 @@ export function analyzeExcelBuffer(
         mapping.resultadoAprendizaje >= 0 ? cleanCellValue(row[mapping.resultadoAprendizaje]) : '',
       juicioRaw,
       juicioEstado,
-      fechaJuicio: mapping.fechaJuicio >= 0 ? cleanCellValue(row[mapping.fechaJuicio]) : '',
+      fechaJuicio,
       funcionario: mapping.funcionario >= 0 ? cleanCellValue(row[mapping.funcionario]) : '',
       grupo: grupoVal || 'Sin grupo asignado',
       esEtapaPractica,
       extraFields,
     });
+  }
+
+  if (maxJudgmentDateStr) {
+    metadata.ultimaFechaJuicio = maxJudgmentDateStr;
   }
 
   if (parsedRows.length === 0) {
@@ -1372,8 +1515,12 @@ export interface DriveSyncConsolidatedResult {
     ficha: string;
     programa: string;
     modalidadFormacion: string;
+    estadoFicha: string;
     fileName: string;
+    fechaInicio: string;
+    fechaFin: string;
     fechaReporte: string;
+    ultimaFechaJuicio: string;
     totalAprendices: number;
     totalDisponibles: number;
     aprobados: number;
@@ -1565,8 +1712,12 @@ export function consolidateDriveSync(params: {
       ficha: item.juicios.metadata.ficha,
       programa: item.juicios.metadata.programa,
       modalidadFormacion: item.juicios.metadata.modalidadFormacion || '',
+      estadoFicha: item.juicios.metadata.estadoFicha || '',
       fileName: item.juicios.metadata.fileName,
+      fechaInicio: item.juicios.metadata.fechaInicio || '',
+      fechaFin: item.juicios.metadata.fechaFin || '',
       fechaReporte: item.juicios.metadata.fechaReporte,
+      ultimaFechaJuicio: item.juicios.metadata.ultimaFechaJuicio || '',
       totalAprendices: item.validation.totalesFicha.totalAprendices,
       totalDisponibles: item.validation.totalesFicha.totalDisponibles,
       aprobados: item.validation.totalesFicha.aprobados,
@@ -2031,3 +2182,579 @@ export function crossRostersWithDriveJuicios(params: {
     },
   };
 }
+
+function chooseBestInasistenciasSheet(workbook: XLSX.WorkBook): string {
+  if (workbook.SheetNames.length === 1) return workbook.SheetNames[0];
+
+  let bestName = workbook.SheetNames[0];
+  let bestScore = -1;
+
+  for (const name of workbook.SheetNames) {
+    const sheet = workbook.Sheets[name];
+    const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' });
+    let score = 0;
+    const normName = normalizeText(name);
+    if (normName.includes('INASIST')) score += 12;
+    if (normName.includes('ASIST') || normName.includes('FALLA') || normName.includes('AUSENC')) {
+      score += 8;
+    }
+    if (normName.includes('RESPUESTA') || normName.includes('FORM')) score += 4;
+    if (normName.includes('JUICIO')) score -= 10;
+
+    const maxScan = Math.min(rows.length, 30);
+    for (let i = 0; i < maxScan; i++) {
+      const text = (rows[i] || []).map((c) => normalizeText(c)).join(' ');
+      if (text.includes('INASIST')) score += 5;
+      if (text.includes('FALLA') || text.includes('AUSENC')) score += 4;
+      if (text.includes('EXCUSA') || text.includes('JUSTIFIC')) score += 4;
+      if (text.includes('MOTIVO') || text.includes('OBSERVACION')) score += 2;
+      if (text.includes('DOCUMENTO') || text.includes('APRENDIZ')) score += 2;
+      if (text.includes('JUICIO DE EVALUACION')) score -= 6;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestName = name;
+    }
+  }
+
+  return bestName;
+}
+
+function detectInasistenciasHeaderRow(rows: unknown[][]): number {
+  let bestIndex = -1;
+  let bestScore = 0;
+
+  const maxScan = Math.min(rows.length, 45);
+  for (let i = 0; i < maxScan; i++) {
+    const row = rows[i] || [];
+    const normalizedCells = row.map((c) => normalizeText(c));
+    let score = 0;
+
+    for (const cell of normalizedCells) {
+      if (!cell) continue;
+      if (DOC_HEADER_PATTERNS.some((p) => p.test(cell)) || cell.includes('DOCUMENTO')) score += 3;
+      if (cell.includes('INASIST') || cell.includes('FALLA') || cell.includes('AUSENC')) score += 4;
+      if (cell.includes('EXCUSA') || cell.includes('JUSTIFIC') || cell.includes('SOPORTE')) score += 3;
+      if (cell.includes('MOTIVO') || cell.includes('OBSERVACION') || cell.includes('NOVEDAD')) score += 2;
+      if (cell.includes('FECHA') || cell.includes('MARCA TEMPORAL') || cell.includes('TIMESTAMP')) score += 2;
+      if (cell === 'NOMBRE' || cell.includes('NOMBRES') || cell.includes('APRENDIZ')) score += 2;
+      if (cell.includes('APELLIDO')) score += 2;
+      if (cell.includes('INSTRUCTOR') || cell.includes('DOCENTE') || cell.includes('FUNCIONARIO')) score += 2;
+      if (cell.includes('COMPETENCIA') || cell.includes('FICHA') || cell.includes('HORAS')) score += 2;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestIndex = i;
+    }
+  }
+
+  if (bestScore >= 3 && bestIndex >= 0) {
+    return bestIndex;
+  }
+
+  return detectHeaderRow(rows);
+}
+
+function parseNumericCell(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value;
+  }
+  const text = cleanCellValue(value);
+  if (!text) return null;
+  const cleaned = text.replace(',', '.').match(/-?\d+(?:\.\d+)?/);
+  if (!cleaned) return null;
+  const num = Number(cleaned[0]);
+  return Number.isFinite(num) ? num : null;
+}
+
+function isAbsenceMarker(raw: string): boolean {
+  const norm = normalizeText(raw);
+  if (!norm) return false;
+  return (
+    norm === 'I' ||
+    norm === 'F' ||
+    norm === 'A' ||
+    norm.includes('INASIST') ||
+    norm.includes('FALLA') ||
+    norm.includes('AUSENT') ||
+    norm.includes('NO ASIST') ||
+    norm === 'SIN ASISTENCIA'
+  );
+}
+
+export function isLikelyInasistenciasBuffer(buffer: ArrayBuffer, fileName: string): boolean {
+  const normFile = normalizeText(fileName);
+  const fileSuggestsInasistencia =
+    normFile.includes('INASIST') ||
+    normFile.includes('ASISTENC') ||
+    normFile.includes('FALLA') ||
+    normFile.includes('AUSENC');
+
+  const workbook = XLSX.read(buffer, { type: 'array', cellDates: true });
+  if (workbook.SheetNames.length === 0) return false;
+
+  const sheetSuggestsInasistencia = workbook.SheetNames.some((s) => {
+    const ns = normalizeText(s);
+    return (
+      ns.includes('INASIST') ||
+      ns.includes('ASISTENC') ||
+      ns.includes('FALLA') ||
+      ns.includes('AUSENC')
+    );
+  });
+
+  const sheetName = chooseBestInasistenciasSheet(workbook);
+  const rows = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[sheetName], {
+    header: 1,
+    defval: '',
+  });
+  if (rows.length < 2) return fileSuggestsInasistencia || sheetSuggestsInasistencia;
+
+  const headerIdx = detectInasistenciasHeaderRow(rows);
+  const headerText = (rows[headerIdx] || []).map((c) => normalizeText(c)).join(' ');
+  const topText = rows
+    .slice(0, Math.min(rows.length, 15))
+    .map((r) => (r || []).map((c) => normalizeText(c)).join(' '))
+    .join(' ');
+
+  if (
+    headerText.includes('JUICIO DE EVALUACION') &&
+    !headerText.includes('INASIST') &&
+    !fileSuggestsInasistencia
+  ) {
+    return false;
+  }
+
+  const headerHasAbsenceCols =
+    headerText.includes('INASIST') ||
+    headerText.includes('FALLA') ||
+    headerText.includes('AUSENC') ||
+    headerText.includes('EXCUSA') ||
+    headerText.includes('JUSTIFIC') ||
+    topText.includes('REPORTE DE INASISTENCIA') ||
+    topText.includes('CONTROL DE ASISTENCIA') ||
+    topText.includes('REGISTRO DE INASISTENCIA');
+
+  return fileSuggestsInasistencia || sheetSuggestsInasistencia || headerHasAbsenceCols;
+}
+
+export function parseInasistenciasBuffer(
+  buffer: ArrayBuffer,
+  fileName: string
+): InasistenciasAnalysisResult {
+  const workbook = XLSX.read(buffer, { type: 'array', cellDates: true });
+  if (workbook.SheetNames.length === 0) {
+    throw new Error('El archivo Excel de inasistencias no contiene hojas.');
+  }
+
+  const sheetName = chooseBestInasistenciasSheet(workbook);
+  const sheet = workbook.Sheets[sheetName];
+  const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' });
+  if (rows.length === 0) {
+    throw new Error(`La hoja "${sheetName}" está vacía.`);
+  }
+
+  const headerRowIndex = detectInasistenciasHeaderRow(rows);
+  const rawHeaders = rows[headerRowIndex] || [];
+  const maxCols = Math.max(
+    rawHeaders.length,
+    ...rows.slice(headerRowIndex, headerRowIndex + 15).map((r) => (r ? r.length : 0))
+  );
+
+  const headers: string[] = [];
+  for (let c = 0; c < maxCols; c++) {
+    headers.push(cleanCellValue(rawHeaders[c]) || `Columna ${XLSX.utils.encode_col(c)}`);
+  }
+
+  const normHeaders = headers.map((h) => normalizeText(h));
+  const findCol = (patterns: RegExp[]): number => {
+    for (const pat of patterns) {
+      const idx = normHeaders.findIndex((h) => pat.test(h));
+      if (idx !== -1) return idx;
+    }
+    return -1;
+  };
+
+  const colTipoDoc = findCol([/TIPO.*DOC/, /^TD$/, /TIPO IDENT/]);
+  const colDoc = findCol(DOC_HEADER_PATTERNS);
+  const colNombre = findCol([
+    /^NOMBRE$/,
+    /^NOMBRES$/,
+    /NOMBRE.*APRENDIZ/,
+    /NOMBRE COMPLETO/,
+    /^APRENDIZ$/,
+  ]);
+  const colApellidos = findCol([/^APELLIDO/, /APELLIDOS/]);
+  const colFicha = findCol([/^FICHA/, /FICHA.*CARACTERIZACION/, /NUMERO.*FICHA/, /^GRUPO$/]);
+  const colPrograma = findCol([/PROGRAMA/, /DENOMINACION/, /ESPECIALIDAD/, /TITULACION/]);
+  const colFecha = findCol([
+    /FECHA.*INICIO/,
+    /FECHA.*INASIST/,
+    /FECHA.*FALLA/,
+    /FECHA.*AUSENC/,
+    /FECHA.*SESION/,
+    /FECHA.*CLASE/,
+    /FECHA.*REPORTE/,
+    /^FECHA$/,
+    /MARCA TEMPORAL/,
+    /TIMESTAMP/,
+  ]);
+  const colFechaFin = findCol([/FECHA.*FIN/, /FECHA.*TERMINA/]);
+  const colCompetencia = findCol([/COMPETENCIA/, /NORMA/, /MODULO/, /ASIGNATURA/, /TEMATICA/]);
+  const colResultado = findCol([/RESULTADO.*APRENDIZAJE/, /^RAP$/, /RESULTADO/]);
+  const colInstructor = findCol([
+    /INSTRUCTOR/,
+    /FUNCIONARIO/,
+    /DOCENTE/,
+    /QUIEN.*REPORTA/,
+    /REPORTADO POR/,
+    /REPORTA/,
+  ]);
+  const colMotivo = findCol([
+    /MOTIVO/,
+    /OBSERVACION/,
+    /DETALLE/,
+    /DESCRIPCION/,
+    /CAUSA/,
+    /COMENTARIO/,
+    /NOVEDAD/,
+  ]);
+  const colJustificacion = findCol([
+    /JUSTIFIC/,
+    /EXCUSA/,
+    /SOPORTE/,
+    /ESTADO.*INASIST/,
+    /TIPO.*INASIST/,
+    /^TIPO$/,
+    /^ESTADO$/,
+  ]);
+  const colHoras = findCol([/HORAS/, /DURACION/, /TIEMPO/]);
+  const colCantidad = findCol([
+    /CANTIDAD.*INASIST/,
+    /TOTAL.*INASIST/,
+    /NO\.?\s*INASIST/,
+    /NUMERO.*INASIST/,
+    /TOTAL.*FALLA/,
+    /^INASISTENCIAS$/,
+    /^FALLAS$/,
+    /^CANTIDAD$/,
+  ]);
+  const colJornada = findCol([/JORNADA/, /HORARIO/]);
+  const colAmbiente = findCol([/AMBIENTE/, /SALON/, /SEDE/]);
+  const colAsistenciaStatus = findCol([/^ASISTENCIA$/, /ESTADO.*ASISTENCIA/, /ASISTIO/]);
+
+  // Detect date-like columns for matrix attendance sheets (e.g. "12/03/2026", "2026-03-12")
+  const dateMatrixCols: number[] = [];
+  normHeaders.forEach((nh, idx) => {
+    if (
+      idx !== colFecha &&
+      idx !== colFechaFin &&
+      (/^\d{1,2}[\/\-]\d{1,2}(?:[\/\-]\d{2,4})?$/.test(nh) ||
+        /^\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2}$/.test(nh))
+    ) {
+      dateMatrixCols.push(idx);
+    }
+  });
+
+  const standardIndices = new Set<number>(
+    [
+      colTipoDoc,
+      colDoc,
+      colNombre,
+      colApellidos,
+      colFicha,
+      colPrograma,
+      colFecha,
+      colFechaFin,
+      colCompetencia,
+      colResultado,
+      colInstructor,
+      colMotivo,
+      colJustificacion,
+      colHoras,
+      colCantidad,
+      colJornada,
+      colAmbiente,
+      colAsistenciaStatus,
+      ...dateMatrixCols,
+    ].filter((i) => i >= 0)
+  );
+
+  const splitTipoAndDoc = (raw: unknown): { tipoDocumento: string; numeroDocumento: string } => {
+    const text = cleanCellValue(raw);
+    if (!text) return { tipoDocumento: '', numeroDocumento: '' };
+    const match = text.match(/^(CC|TI|CE|PEP|PPT|RC|NIT)\s*[-:.\s]+\s*(.+)$/i);
+    if (match) {
+      return {
+        tipoDocumento: match[1].toUpperCase(),
+        numeroDocumento: normalizeDocumentId(match[2]),
+      };
+    }
+    return { tipoDocumento: '', numeroDocumento: normalizeDocumentId(text) };
+  };
+
+  const splitFichaAndPrograma = (raw: unknown): { ficha: string; programa: string } => {
+    const text = cleanCellValue(raw);
+    if (!text) return { ficha: '', programa: '' };
+    const match = text.match(/^(\d{4,10})\s*[-–:]\s*(.+)$/);
+    if (match) {
+      return { ficha: match[1], programa: match[2].trim() };
+    }
+    return { ficha: extractFichaCode(text), programa: '' };
+  };
+
+  const topMeta = extractTopMetadata(rows, headerRowIndex, fileName, sheetName);
+  const fallbackFicha = topMeta.ficha || extractFichaCode(fileName);
+  const registros: InasistenciaRecord[] = [];
+
+  for (let r = headerRowIndex + 1; r < rows.length; r++) {
+    const row = rows[r] || [];
+    const parsedId = colDoc >= 0 ? splitTipoAndDoc(row[colDoc]) : { tipoDocumento: '', numeroDocumento: '' };
+    const doc = parsedId.numeroDocumento;
+    const tipoDocumento =
+      (colTipoDoc >= 0 ? cleanCellValue(row[colTipoDoc]) : '') || parsedId.tipoDocumento;
+    const nombre = colNombre >= 0 && colNombre !== colDoc ? cleanCellValue(row[colNombre]) : '';
+    const apellidos = colApellidos >= 0 ? cleanCellValue(row[colApellidos]) : '';
+    const nombreCompleto =
+      [nombre, apellidos].filter(Boolean).join(' ') || (doc ? `Aprendiz ${doc}` : '');
+
+    if (!doc && !nombreCompleto) continue;
+    if (doc && normalizeText(doc).includes('DOCUMENTO')) continue;
+
+    // If sheet has explicit attendance status column, skip "ASISTIO" / "PRESENTE" rows
+    if (colAsistenciaStatus >= 0) {
+      const statusNorm = normalizeText(row[colAsistenciaStatus]);
+      if (
+        statusNorm &&
+        !isAbsenceMarker(statusNorm) &&
+        (statusNorm === 'SI' ||
+          statusNorm === 'S' ||
+          statusNorm.includes('ASISTIO') ||
+          statusNorm.includes('PRESENTE'))
+      ) {
+        continue;
+      }
+    }
+
+    const parsedFicha =
+      colFicha >= 0 ? splitFichaAndPrograma(row[colFicha]) : { ficha: '', programa: '' };
+    const ficha = parsedFicha.ficha || fallbackFicha || '';
+    const programa =
+      (colPrograma >= 0 ? cleanCellValue(row[colPrograma]) : '') ||
+      parsedFicha.programa ||
+      topMeta.denominacion ||
+      topMeta.programa ||
+      '';
+    const competencia = colCompetencia >= 0 ? cleanCellValue(row[colCompetencia]) : '';
+    const resultadoAprendizaje = colResultado >= 0 ? cleanCellValue(row[colResultado]) : '';
+    const instructor = colInstructor >= 0 ? cleanCellValue(row[colInstructor]) : '';
+    const motivo = colMotivo >= 0 ? cleanCellValue(row[colMotivo]) : '';
+    const estadoJustificacion = colJustificacion >= 0 ? cleanCellValue(row[colJustificacion]) : '';
+    const jornada = colJornada >= 0 ? cleanCellValue(row[colJornada]) : '';
+    const ambiente = colAmbiente >= 0 ? cleanCellValue(row[colAmbiente]) : '';
+    const horas = colHoras >= 0 ? parseNumericCell(row[colHoras]) : null;
+
+    const extraFields: Record<string, string> = {};
+    for (let c = 0; c < headers.length; c++) {
+      if (standardIndices.has(c)) continue;
+      const val = cleanCellValue(row[c]);
+      if (val) {
+        extraFields[headers[c]] = val;
+      }
+    }
+
+    // Matrix attendance sheet with date columns
+    if (dateMatrixCols.length > 0 && colFecha === -1) {
+      let emittedFromMatrix = 0;
+      for (const dc of dateMatrixCols) {
+        const cellText = cleanCellValue(row[dc]);
+        if (!isAbsenceMarker(cellText)) continue;
+        emittedFromMatrix++;
+        registros.push({
+          id: `${fileName}-${r + 1}-${dc}`,
+          rowNumber: r + 1,
+          tipoDocumento,
+          numeroDocumento: doc,
+          nombre,
+          apellidos,
+          nombreCompleto,
+          ficha,
+          programa,
+          fechaInasistencia: headers[dc],
+          competencia,
+          resultadoAprendizaje,
+          instructor,
+          motivo: motivo || cellText,
+          estadoJustificacion,
+          horas,
+          cantidad: 1,
+          jornada,
+          ambiente,
+          archivoOrigen: fileName,
+          extraFields,
+        });
+      }
+      if (emittedFromMatrix > 0) continue;
+    }
+
+    const rawCantidad = colCantidad >= 0 ? parseNumericCell(row[colCantidad]) : null;
+    if (colCantidad >= 0 && rawCantidad !== null && rawCantidad <= 0) {
+      // Explicit 0 absences in a summary table
+      continue;
+    }
+
+    const fechaRaw = colFecha >= 0 ? row[colFecha] : undefined;
+    const parsedDate = parseJudgmentDateTimestamp(fechaRaw);
+    const fechaInasistencia =
+      parsedDate?.displayDate || (colFecha >= 0 ? cleanCellValue(fechaRaw) : '');
+    const fechaFinRaw = colFechaFin >= 0 ? row[colFechaFin] : undefined;
+    const parsedFechaFin = parseJudgmentDateTimestamp(fechaFinRaw);
+    const fechaFin =
+      parsedFechaFin?.displayDate || (colFechaFin >= 0 ? cleanCellValue(fechaFinRaw) : '');
+    const cantidad = rawCantidad !== null && rawCantidad > 0 ? rawCantidad : 1;
+
+    registros.push({
+      id: `${fileName}-${r + 1}`,
+      rowNumber: r + 1,
+      tipoDocumento,
+      numeroDocumento: doc,
+      nombre,
+      apellidos,
+      nombreCompleto,
+      ficha,
+      programa,
+      fechaInasistencia,
+      ...(fechaFin ? { fechaFin } : {}),
+      competencia,
+      resultadoAprendizaje,
+      instructor,
+      motivo,
+      estadoJustificacion,
+      horas,
+      cantidad,
+      jornada,
+      ambiente,
+      archivoOrigen: fileName,
+      extraFields,
+    });
+  }
+
+  const totalCantidad = registros.reduce((sum, item) => sum + item.cantidad, 0);
+  const warnings: string[] = [];
+  if (registros.length === 0) {
+    warnings.push(
+      'No se encontraron registros de inasistencias válidos en el archivo seleccionado.'
+    );
+  }
+
+  return {
+    fileName,
+    sheetName,
+    headerRowNumber: headerRowIndex + 1,
+    fichaDetectada: fallbackFicha,
+    programa: topMeta.denominacion || topMeta.programa,
+    fechaReporte: topMeta.fechaReporte || topMeta.fechaGrabacion,
+    registros,
+    totalCantidad,
+    warnings,
+  };
+}
+
+export function attachInasistenciasToAprendices(
+  aprendices: AprendizResumen[],
+  inasistencias: InasistenciaRecord[]
+): AprendizResumen[] {
+  if (inasistencias.length === 0) {
+    return aprendices.map((a) => ({
+      ...a,
+      inasistenciasCount: 0,
+      inasistenciasHoras: 0,
+      inasistencias: [],
+    }));
+  }
+
+  const byDoc = new Map<string, InasistenciaRecord[]>();
+  const byName = new Map<string, InasistenciaRecord[]>();
+
+  for (const rec of inasistencias) {
+    const docKey = rec.numeroDocumento ? canonicalDocKey(rec.numeroDocumento) : '';
+    if (docKey) {
+      const list = byDoc.get(docKey) || [];
+      list.push(rec);
+      byDoc.set(docKey, list);
+    } else if (rec.nombreCompleto) {
+      const nameKey = normalizeText(rec.nombreCompleto);
+      if (nameKey) {
+        const list = byName.get(nameKey) || [];
+        list.push(rec);
+        byName.set(nameKey, list);
+      }
+    }
+  }
+
+  return aprendices.map((apr) => {
+    const docKey = canonicalDocKey(apr.numeroDocumento);
+    const nameKey = normalizeText(apr.nombreCompleto);
+    const aprFichaNorm = apr.ficha ? normalizeFichaId(apr.ficha) : '';
+    const matchedByDoc = (docKey ? byDoc.get(docKey) || [] : []).filter((rec) => {
+      if (!aprFichaNorm || !rec.ficha) return true;
+      return normalizeFichaId(rec.ficha) === aprFichaNorm;
+    });
+    const matchedByName =
+      matchedByDoc.length === 0 && nameKey
+        ? (byName.get(nameKey) || []).filter((rec) => {
+            if (!aprFichaNorm || !rec.ficha) return true;
+            return normalizeFichaId(rec.ficha) === aprFichaNorm;
+          })
+        : [];
+
+    const combined = [...matchedByDoc, ...matchedByName].sort((a, b) => {
+      const tsA = parseJudgmentDateTimestamp(a.fechaFin || a.fechaInasistencia)?.timestamp ?? 0;
+      const tsB = parseJudgmentDateTimestamp(b.fechaFin || b.fechaInasistencia)?.timestamp ?? 0;
+      return tsB - tsA;
+    });
+
+    const count = combined.reduce((sum, r) => sum + (r.cantidad || 1), 0);
+    const horas = combined.reduce((sum, r) => sum + (r.horas || 0), 0);
+
+    return {
+      ...apr,
+      inasistenciasCount: count,
+      inasistenciasHoras: horas,
+      inasistencias: combined,
+    };
+  });
+}
+
+export function exportInasistenciasToExcel(
+  registros: InasistenciaRecord[],
+  fileName = 'Reporte_Inasistencias_Consolidado'
+): void {
+  const wb = XLSX.utils.book_new();
+  const rows = registros.map((r) => ({
+    Ficha: r.ficha || 'No registrada',
+    Programa: r.programa || '',
+    'Tipo Documento': r.tipoDocumento,
+    'Número de Documento': r.numeroDocumento,
+    Aprendiz: r.nombreCompleto,
+    'Fecha Inicio': r.fechaInasistencia || 'Sin fecha',
+    'Fecha Fin': r.fechaFin || '',
+    Cantidad: r.cantidad,
+    Horas: r.horas ?? '',
+    Competencia: r.competencia,
+    'Resultado de Aprendizaje': r.resultadoAprendizaje,
+    'Instructor que reporta': r.instructor,
+    'Justificación / Estado': r.estadoJustificacion,
+    'Motivo / Observaciones': r.motivo,
+    Jornada: r.jornada,
+    Ambiente: r.ambiente,
+    'Archivo Origen': r.archivoOrigen,
+  }));
+
+  const ws = XLSX.utils.json_to_sheet(rows);
+  XLSX.utils.book_append_sheet(wb, ws, 'Inasistencias');
+  XLSX.writeFile(wb, `${fileName}.xlsx`);
+}
+

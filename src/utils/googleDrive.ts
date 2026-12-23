@@ -3,6 +3,11 @@ export const DEFAULT_DRIVE_FOLDER_URL =
 
 export const DEFAULT_DRIVE_FOLDER_ID = '1W0nHdRvO0us15lTjyNYY5TqxtASVwfTr';
 
+export const DEFAULT_INASISTENCIAS_DRIVE_URL =
+  'https://drive.google.com/drive/folders/1tuyu3WsrxKsIkKtPesgeXLfPMS53uCbi';
+
+export const DEFAULT_INASISTENCIAS_DRIVE_FOLDER_ID = '1tuyu3WsrxKsIkKtPesgeXLfPMS53uCbi';
+
 export interface DriveFileItem {
   id: string;
   name: string;
@@ -20,19 +25,46 @@ export class DriveAuthError extends Error {
   }
 }
 
-export function extractDriveFolderId(urlOrId: string): string {
+export interface ParsedDriveResource {
+  kind: 'folder' | 'spreadsheet' | 'file';
+  id: string;
+}
+
+export function parseDriveResourceUrl(urlOrId: string): ParsedDriveResource {
   const trimmed = urlOrId.trim();
-  if (!trimmed) return DEFAULT_DRIVE_FOLDER_ID;
+  if (!trimmed) {
+    return { kind: 'folder', id: DEFAULT_DRIVE_FOLDER_ID };
+  }
 
   const folderMatch = trimmed.match(/\/folders\/([a-zA-Z0-9_-]+)/);
-  if (folderMatch) return folderMatch[1];
+  if (folderMatch) {
+    return { kind: 'folder', id: folderMatch[1] };
+  }
+
+  const sheetMatch = trimmed.match(/docs\.google\.com\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
+  if (sheetMatch) {
+    return { kind: 'spreadsheet', id: sheetMatch[1] };
+  }
+
+  const fileMatch = trimmed.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/);
+  if (fileMatch) {
+    return { kind: 'file', id: fileMatch[1] };
+  }
 
   const idParamMatch = trimmed.match(/[?&]id=([a-zA-Z0-9_-]+)/);
-  if (idParamMatch) return idParamMatch[1];
+  if (idParamMatch) {
+    return { kind: 'folder', id: idParamMatch[1] };
+  }
 
-  if (/^[a-zA-Z0-9_-]{10,}$/.test(trimmed)) return trimmed;
+  if (/^[a-zA-Z0-9_-]{10,}$/.test(trimmed)) {
+    return { kind: 'folder', id: trimmed };
+  }
 
-  return DEFAULT_DRIVE_FOLDER_ID;
+  return { kind: 'folder', id: DEFAULT_DRIVE_FOLDER_ID };
+}
+
+export function extractDriveFolderId(urlOrId: string): string {
+  return parseDriveResourceUrl(urlOrId).id;
 }
 
 export function isSpreadsheetDriveFile(file: DriveFileItem): boolean {
@@ -69,6 +101,35 @@ function extractReadableGoogleError(errText: string, fallback: string): string {
     // non-JSON body
   }
   return fallback;
+}
+
+export async function listDriveFilesFromUrl(
+  urlOrId: string,
+  accessToken?: string | null,
+  fallbackFileName = 'Reporte_Inasistencias_Drive.xlsx'
+): Promise<DriveFileItem[]> {
+  const resource = parseDriveResourceUrl(urlOrId);
+  if (resource.kind === 'spreadsheet') {
+    return [
+      {
+        id: resource.id,
+        name: fallbackFileName,
+        mimeType: 'application/vnd.google-apps.spreadsheet',
+        webViewLink: `https://docs.google.com/spreadsheets/d/${resource.id}/edit`,
+      },
+    ];
+  }
+  if (resource.kind === 'file') {
+    return [
+      {
+        id: resource.id,
+        name: fallbackFileName,
+        mimeType: 'application/vnd.ms-excel',
+        webViewLink: `https://drive.google.com/file/d/${resource.id}/view`,
+      },
+    ];
+  }
+  return listExcelFilesInDriveFolder(resource.id, accessToken);
 }
 
 export async function listExcelFilesInDriveFolder(

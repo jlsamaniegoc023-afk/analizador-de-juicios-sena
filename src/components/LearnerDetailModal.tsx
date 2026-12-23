@@ -90,7 +90,7 @@ export function LearnerDetailModal({ aprendiz, onClose }: LearnerDetailModalProp
           </div>
 
           {/* Judgment Counters */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 py-3 border-y border-slate-200">
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-4 py-3 border-y border-slate-200">
             <div>
               <div className="text-xs text-slate-500">Total Juicios</div>
               <div className="mt-0.5 text-xl font-semibold font-mono tabular-nums text-slate-900">
@@ -115,7 +115,65 @@ export function LearnerDetailModal({ aprendiz, onClose }: LearnerDetailModalProp
                 {aprendiz.porEvaluar}
               </div>
             </div>
+            <div>
+              <div className="text-xs text-slate-500">Inasistencias</div>
+              <div
+                className={`mt-0.5 text-xl font-semibold font-mono tabular-nums ${
+                  (aprendiz.inasistenciasCount ?? 0) > 0 ? 'text-red-600' : 'text-slate-700'
+                }`}
+              >
+                {aprendiz.inasistenciasCount ?? 0}
+              </div>
+            </div>
           </div>
+
+          {aprendiz.inasistencias && aprendiz.inasistencias.length > 0 && (
+            <section className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Inasistencias Reportadas ({aprendiz.inasistenciasCount ?? aprendiz.inasistencias.length})
+                </h3>
+                {(aprendiz.inasistenciasHoras ?? 0) > 0 && (
+                  <span className="text-xs font-mono tabular-nums text-slate-600">
+                    Total horas: {aprendiz.inasistenciasHoras} h
+                  </span>
+                )}
+              </div>
+              <div className="border border-slate-200 rounded-xl overflow-hidden divide-y divide-slate-200">
+                {aprendiz.inasistencias.map((ina) => (
+                  <div key={ina.id} className="p-3.5 bg-white space-y-1 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono tabular-nums font-semibold text-slate-900">
+                        {ina.fechaFin && ina.fechaFin !== ina.fechaInasistencia
+                          ? `${ina.fechaInasistencia} – ${ina.fechaFin}`
+                          : ina.fechaInasistencia || 'Sin fecha'}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        {ina.estadoJustificacion && (
+                          <span className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 text-[11px] font-medium text-slate-700">
+                            {ina.estadoJustificacion}
+                          </span>
+                        )}
+                        <span className="px-2 py-0.5 rounded bg-red-50 border border-red-200 text-red-700 font-mono tabular-nums font-semibold">
+                          Cant: {ina.cantidad}
+                          {ina.horas !== null ? ` · ${ina.horas} h` : ''}
+                        </span>
+                      </div>
+                    </div>
+                    {ina.competencia && (
+                      <div className="font-medium text-slate-800">{ina.competencia}</div>
+                    )}
+                    {ina.motivo && <div className="text-slate-600">{ina.motivo}</div>}
+                    <div className="text-[11px] text-slate-400 flex flex-wrap gap-x-2">
+                      {ina.instructor && <span>Instructor: {ina.instructor}</span>}
+                      {ina.jornada && <span>· {ina.jornada}</span>}
+                      {ina.ambiente && <span>· {ina.ambiente}</span>}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
 
           {/* Structured available profile data */}
           <section className="space-y-2.5">

@@ -65,6 +65,43 @@ export interface AprendicesRosterResult {
   warnings: string[];
 }
 
+export interface InasistenciaRecord {
+  id: string;
+  rowNumber: number;
+  tipoDocumento: string;
+  numeroDocumento: string;
+  nombre: string;
+  apellidos: string;
+  nombreCompleto: string;
+  ficha: string;
+  programa: string;
+  fechaInasistencia: string;
+  fechaFin?: string;
+  competencia: string;
+  resultadoAprendizaje: string;
+  instructor: string;
+  motivo: string;
+  estadoJustificacion: string;
+  horas: number | null;
+  cantidad: number;
+  jornada: string;
+  ambiente: string;
+  archivoOrigen: string;
+  extraFields: Record<string, string>;
+}
+
+export interface InasistenciasAnalysisResult {
+  fileName: string;
+  sheetName: string;
+  headerRowNumber: number;
+  fichaDetectada: string;
+  programa: string;
+  fechaReporte: string;
+  registros: InasistenciaRecord[];
+  totalCantidad: number;
+  warnings: string[];
+}
+
 export interface AprendizResumen {
   numeroDocumento: string;
   tipoDocumento: string;
@@ -95,6 +132,9 @@ export interface AprendizResumen {
   esDisponible: boolean;
   razonDisponibilidad: string;
   juicios: JuicioRow[];
+  inasistenciasCount?: number;
+  inasistenciasHoras?: number;
+  inasistencias?: InasistenciaRecord[];
 }
 
 export interface CompetenciaResumen {
@@ -137,6 +177,7 @@ export interface FichaMetadata {
   fechaInicio?: string;
   fechaFin?: string;
   fechaReporte: string;
+  ultimaFechaJuicio?: string;
   fechaGrabacion: string;
   regional: string;
   centro: string;

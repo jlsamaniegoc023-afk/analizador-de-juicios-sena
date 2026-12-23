@@ -6,16 +6,21 @@ import {
   FolderOpen,
   RefreshCw,
 } from 'lucide-react';
-import type { AprendicesRosterResult, WorkbookAnalysis } from '../types/juicios';
+import type {
+  AprendicesRosterResult,
+  InasistenciasAnalysisResult,
+  WorkbookAnalysis,
+} from '../types/juicios';
 import type { DriveFileItem } from '../utils/googleDrive';
 import { GoogleSignInButton } from './GoogleSignInButton';
 
 export interface AnalyzedDriveEntry {
   file: DriveFileItem;
   buffer?: ArrayBuffer;
-  kind: 'PENDING' | 'JUICIOS' | 'ROSTER' | 'ERROR';
+  kind: 'PENDING' | 'JUICIOS' | 'ROSTER' | 'INASISTENCIAS' | 'ERROR';
   juicios?: WorkbookAnalysis;
   roster?: AprendicesRosterResult;
+  inasistencias?: InasistenciasAnalysisResult;
   errorMessage?: string;
 }
 
@@ -257,7 +262,10 @@ export function DriveRepositoryPanel({
                 {entries.map((entry) => {
                   const jTotals = entry.juicios?.totalesFicha;
                   const fichaLabel =
-                    entry.juicios?.metadata.ficha || entry.roster?.fichaDetectada || '';
+                    entry.juicios?.metadata.ficha ||
+                    entry.roster?.fichaDetectada ||
+                    entry.inasistencias?.fichaDetectada ||
+                    '';
                   const isSelected = selectedDriveKey === entry.file.name;
 
                   return (
@@ -311,6 +319,17 @@ export function DriveRepositoryPanel({
                             </div>
                           </div>
                         )}
+                        {entry.kind === 'INASISTENCIAS' && (
+                          <div>
+                            <span className="font-semibold text-amber-800">
+                              Reporte de Inasistencias
+                            </span>
+                            <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                              {entry.inasistencias?.totalCantidad ?? 0} inasistencias
+                              {fichaLabel ? ` · Ficha ${fichaLabel}` : ''}
+                            </div>
+                          </div>
+                        )}
                       </td>
 
                       <td className="py-3 px-4 font-mono tabular-nums text-slate-700 whitespace-nowrap">
@@ -318,7 +337,9 @@ export function DriveRepositoryPanel({
                           ? entry.juicios?.metadata.fechaReporte || 'No registrada'
                           : entry.kind === 'ROSTER'
                             ? entry.roster?.fechaGrabacion || '—'
-                            : '—'}
+                            : entry.kind === 'INASISTENCIAS'
+                              ? entry.inasistencias?.fechaReporte || '—'
+                              : '—'}
                       </td>
 
                       <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700">
@@ -376,6 +397,10 @@ export function DriveRepositoryPanel({
                         ) : entry.kind === 'ROSTER' ? (
                           <span className="text-[11px] font-medium text-emerald-700">
                             Vinculado por Doc.
+                          </span>
+                        ) : entry.kind === 'INASISTENCIAS' ? (
+                          <span className="text-[11px] font-medium text-amber-700">
+                            Pestaña Inasistencias
                           </span>
                         ) : null}
                       </td>

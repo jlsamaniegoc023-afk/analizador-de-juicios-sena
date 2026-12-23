@@ -16,21 +16,27 @@ import {
 import { CompetencyMatrix } from './components/CompetencyMatrix';
 import { DriveRepositoryPanel, type AnalyzedDriveEntry } from './components/DriveRepositoryPanel';
 import { GoogleSignInButton } from './components/GoogleSignInButton';
+import { InasistenciasPanel } from './components/InasistenciasPanel';
 import { LearnerCard } from './components/LearnerCard';
 import { LearnerDetailModal } from './components/LearnerDetailModal';
 import type {
   AprendicesRosterResult,
   AprendizResumen,
+  InasistenciasAnalysisResult,
   SheetParseConfig,
   WorkbookAnalysis,
 } from './types/juicios';
 import {
   analyzeExcelBuffer,
+  attachInasistenciasToAprendices,
   consolidateDriveSync,
   crossRostersWithDriveJuicios,
   exportAnalysisToExcel,
   extractFichaCode,
+  isLikelyInasistenciasBuffer,
+  normalizeText,
   parseAprendicesRosterBuffer,
+  parseInasistenciasBuffer,
   validateFichaAndMerge,
 } from './utils/excelParser';
 import {
@@ -41,9 +47,11 @@ import {
 } from './utils/googleAuth';
 import {
   DEFAULT_DRIVE_FOLDER_URL,
+  DEFAULT_INASISTENCIAS_DRIVE_URL,
   downloadDriveExcelAsBuffer,
   DriveAuthError,
   extractDriveFolderId,
+  listDriveFilesFromUrl,
   listExcelFilesInDriveFolder,
   type DriveFileItem,
 } from './utils/googleDrive';
@@ -52,9 +60,22 @@ import {
   buildSampleWorkbookBuffer,
 } from './utils/sampleExcel';
 
-type ActiveTab = 'drive' | 'fichas' | 'tarjetas' | 'matriz';
+type ActiveTab = 'drive' | 'fichas' | 'tarjetas' | 'matriz' | 'inasistencias';
 type StatusFilter = 'todos' | 'disponibles' | 'no_aprobados' | 'pendientes_lectiva';
 type DataSource = 'local' | 'drive';
+type FichaEstadoFilter = 'ALL' | 'TERMINADA_POR_FECHA' | 'EN_EJECUCION';
+
+const INASISTENCIAS_DRIVE_URL_STORAGE_KEY = 'sena_inasistencias_drive_url';
+
+function isFichaTerminadaPorFecha(estadoFicha: string): boolean {
+  const norm = normalizeText(estadoFicha);
+  return norm.includes('TERMINADA');
+}
+
+function isFichaEnEjecucion(estadoFicha: string): boolean {
+  const norm = normalizeText(estadoFicha);
+  return norm.includes('EJECUCION');
+}
 
 export default function App() {
   const juiciosInputRef = useRef<HTMLInputElement | null>(null);
@@ -88,6 +109,7 @@ export default function App() {
   const [driveEntries, setDriveEntries] = useState<AnalyzedDriveEntry[]>([]);
   const [selectedDriveKey, setSelectedDriveKey] = useState<string>('ALL');
   const [fichaSearchQuery, setFichaSearchQuery] = useState<string>('');
+  const [fichaEstadoFilter, setFichaEstadoFilter] = useState<FichaEstadoFilter>('ALL');
   const [showNoAprobadosPanel, setShowNoAprobadosPanel] = useState<boolean>(false);
   const [noAprobadosSearch, setNoAprobadosSearch] = useState<string>('');
   const [noAprobadosEstadoFilter, setNoAprobadosEstadoFilter] = useState<string>('ALL');
@@ -98,6 +120,26 @@ export default function App() {
     null
   );
   const [driveError, setDriveError] = useState<string | null>(null);
+
+  // Inasistencias state (Drive + local fallback)
+  const [inasistenciasDriveUrl, setInasistenciasDriveUrl] = useState<string>(() => {
+    try {
+      return localStorage.getItem(INASISTENCIAS_DRIVE_URL_STORAGE_KEY) || DEFAULT_INASISTENCIAS_DRIVE_URL;
+    } catch {
+      return DEFAULT_INASISTENCIAS_DRIVE_URL;
+    }
+  });
+  const [inasistenciasDriveResults, setInasistenciasDriveResults] = useState<
+    InasistenciasAnalysisResult[]
+  >([]);
+  const [localInasistenciasResults, setLocalInasistenciasResults] = useState<
+    InasistenciasAnalysisResult[]
+  >([]);
+  const [isSyncingInasistencias, setIsSyncingInasistencias] = useState<boolean>(false);
+  const [inasistenciasSyncStatus, setInasistenciasSyncStatus] = useState<string | null>(null);
+  const [inasistenciasSyncError, setInasistenciasSyncError] = useState<string | null>(null);
+  const [inasistenciasRequiresAuth, setInasistenciasRequiresAuth] = useState<boolean>(false);
+  const [inasistenciasInitialSearch, setInasistenciasInitialSearch] = useState<string>('');
 
   const processJuiciosBuffer = useCallback(
     (buffer: ArrayBuffer, fileName: string, config?: Partial<SheetParseConfig>) => {
@@ -211,6 +253,15 @@ export default function App() {
   const classifyAndAnalyzeBuffer = useCallback(
     (file: DriveFileItem, buffer: ArrayBuffer): AnalyzedDriveEntry => {
       try {
+        if (isLikelyInasistenciasBuffer(buffer, file.name)) {
+          const parsedInasistencias = parseInasistenciasBuffer(buffer, file.name);
+          return {
+            file,
+            kind: 'INASISTENCIAS',
+            inasistencias: parsedInasistencias,
+          };
+        }
+
         const analysis = analyzeExcelBuffer(buffer, file.name);
         if (
           analysis.columnMapping.competencia >= 0 &&
@@ -383,16 +434,103 @@ export default function App() {
     [driveFolderUrl, classifyAndAnalyzeBuffer]
   );
 
+  const handleChangeInasistenciasDriveUrl = useCallback((url: string) => {
+    setInasistenciasDriveUrl(url);
+    try {
+      if (url.trim()) {
+        localStorage.setItem(INASISTENCIAS_DRIVE_URL_STORAGE_KEY, url.trim());
+      } else {
+        localStorage.removeItem(INASISTENCIAS_DRIVE_URL_STORAGE_KEY);
+      }
+    } catch {
+      // ignore storage failure
+    }
+  }, []);
+
+  const runInasistenciasDriveSync = useCallback(
+    async (accessToken: string | null, urlToSync: string) => {
+      setIsSyncingInasistencias(true);
+      setInasistenciasSyncError(null);
+      setInasistenciasRequiresAuth(false);
+      setInasistenciasSyncStatus('Sincronizando reportes de inasistencias desde Google Drive...');
+
+      try {
+        const files = await listDriveFilesFromUrl(
+          urlToSync,
+          accessToken,
+          'Reporte_Inasistencias_Drive.xlsx'
+        );
+        if (files.length === 0) {
+          setInasistenciasDriveResults([]);
+          setInasistenciasSyncError(
+            'No se encontraron hojas de cálculo o archivos Excel en el enlace de Drive indicado.'
+          );
+          return;
+        }
+
+        const parsedResults: InasistenciasAnalysisResult[] = [];
+        for (let i = 0; i < files.length; i++) {
+          const currentFile = files[i];
+          setInasistenciasSyncStatus(
+            `Leyendo inasistencias (${i + 1} de ${files.length}): ${currentFile.name}`
+          );
+          const buffer = await downloadDriveExcelAsBuffer(currentFile, accessToken);
+          const normName = normalizeText(currentFile.name);
+          if (
+            files.length === 1 ||
+            isLikelyInasistenciasBuffer(buffer, currentFile.name) ||
+            normName.includes('INASIST') ||
+            normName.includes('ASIST')
+          ) {
+            const parsed = parseInasistenciasBuffer(buffer, currentFile.name);
+            if (parsed.registros.length > 0 || files.length === 1) {
+              parsedResults.push(parsed);
+            }
+          }
+        }
+
+        setInasistenciasDriveResults(parsedResults);
+        if (parsedResults.length === 0) {
+          setInasistenciasSyncError(
+            'Se leyeron los archivos de Drive, pero ninguno contiene columnas de inasistencias reconocibles.'
+          );
+        }
+      } catch (err) {
+        if (err instanceof DriveAuthError) {
+          clearCachedAccessToken();
+          setInasistenciasRequiresAuth(true);
+          setInasistenciasSyncError(err.message);
+        } else {
+          setInasistenciasSyncError(
+            err instanceof Error
+              ? err.message
+              : 'No se pudo sincronizar las inasistencias desde Google Drive.'
+          );
+        }
+      } finally {
+        setIsSyncingInasistencias(false);
+        setInasistenciasSyncStatus(null);
+      }
+    },
+    []
+  );
+
   useEffect(() => {
     const unsubscribe = initAuth();
 
     if (!hasAutoSyncedRef.current) {
       hasAutoSyncedRef.current = true;
       void runDriveSyncPipeline(null);
+      if (
+        inasistenciasDriveUrl.trim() &&
+        inasistenciasDriveUrl.trim() !== driveFolderUrl.trim()
+      ) {
+        void runInasistenciasDriveSync(null, inasistenciasDriveUrl.trim());
+      }
     }
 
     return () => unsubscribe();
-  }, [runDriveSyncPipeline]);
+  }, [runDriveSyncPipeline, runInasistenciasDriveSync, inasistenciasDriveUrl, driveFolderUrl]);
 
   const handleSyncDrive = useCallback(async () => {
     if (isSyncing) return;
@@ -420,6 +558,66 @@ export default function App() {
     await runDriveSyncPipeline(token);
   }, [isSyncing, requiresPrivateAuth, runDriveSyncPipeline]);
 
+  const handleSyncInasistenciasDrive = useCallback(async () => {
+    const customUrl = inasistenciasDriveUrl.trim() || DEFAULT_INASISTENCIAS_DRIVE_URL;
+    const useCustomSource = Boolean(customUrl && customUrl !== driveFolderUrl.trim());
+
+    if (!useCustomSource) {
+      await handleSyncDrive();
+      return;
+    }
+
+    if (isSyncingInasistencias) return;
+    setInasistenciasSyncError(null);
+    let token = getAccessToken();
+
+    if (inasistenciasRequiresAuth && !token) {
+      setIsSyncingInasistencias(true);
+      setInasistenciasSyncStatus('Conectando con Google Drive...');
+      try {
+        const result = await googleSignIn(true);
+        setInasistenciasRequiresAuth(false);
+        token = result.accessToken;
+      } catch (err) {
+        setIsSyncingInasistencias(false);
+        setInasistenciasSyncStatus(null);
+        setInasistenciasSyncError(
+          err instanceof Error ? err.message : 'No se pudo iniciar sesión con Google Drive.'
+        );
+        return;
+      }
+    }
+
+    await runInasistenciasDriveSync(token, customUrl);
+  }, [
+    inasistenciasDriveUrl,
+    driveFolderUrl,
+    handleSyncDrive,
+    isSyncingInasistencias,
+    inasistenciasRequiresAuth,
+    runInasistenciasDriveSync,
+  ]);
+
+  const handleLocalInasistenciasFile = useCallback(async (file: File) => {
+    if (!/\.(xlsx|xls|csv)$/i.test(file.name)) {
+      setInasistenciasSyncError('Formato no compatible. Selecciona un archivo .xlsx, .xls o .csv.');
+      return;
+    }
+    try {
+      setInasistenciasSyncError(null);
+      const buffer = await file.arrayBuffer();
+      const parsed = parseInasistenciasBuffer(buffer, file.name);
+      setLocalInasistenciasResults((prev) => [
+        ...prev.filter((item) => item.fileName !== file.name),
+        parsed,
+      ]);
+    } catch (err) {
+      setInasistenciasSyncError(
+        err instanceof Error ? err.message : 'No se pudo leer el archivo de inasistencias.'
+      );
+    }
+  }, []);
+
   const syncedJuiciosList = useMemo(
     () =>
       driveEntries
@@ -438,6 +636,45 @@ export default function App() {
         )
         .map((e) => e.roster),
     [driveEntries]
+  );
+
+  const syncedInasistenciasList = useMemo(
+    () =>
+      driveEntries
+        .filter((e): e is AnalyzedDriveEntry & { inasistencias: InasistenciasAnalysisResult } =>
+          Boolean(e.kind === 'INASISTENCIAS' && e.inasistencias)
+        )
+        .map((e) => e.inasistencias),
+    [driveEntries]
+  );
+
+  const allInasistenciasSources = useMemo(() => {
+    const byFile = new Map<string, InasistenciasAnalysisResult>();
+    for (const r of syncedInasistenciasList) byFile.set(r.fileName, r);
+    for (const r of inasistenciasDriveResults) byFile.set(r.fileName, r);
+    for (const r of localInasistenciasResults) byFile.set(r.fileName, r);
+    return Array.from(byFile.values());
+  }, [syncedInasistenciasList, inasistenciasDriveResults, localInasistenciasResults]);
+
+  const allInasistenciasRegistros = useMemo(
+    () => allInasistenciasSources.flatMap((s) => s.registros),
+    [allInasistenciasSources]
+  );
+
+  const inasistenciasSourceSummaries = useMemo(
+    () =>
+      allInasistenciasSources.map((s) => ({
+        fileName: s.fileName,
+        totalRegistros: s.registros.length,
+        totalCantidad: s.totalCantidad,
+        fechaReporte: s.fechaReporte,
+      })),
+    [allInasistenciasSources]
+  );
+
+  const totalInasistenciasGlobal = useMemo(
+    () => allInasistenciasRegistros.reduce((sum, r) => sum + (r.cantidad || 1), 0),
+    [allInasistenciasRegistros]
   );
 
   const allRosters = useMemo(() => {
@@ -501,7 +738,21 @@ export default function App() {
     });
   }, [hasRosterData, dataSource, juiciosAnalysis, localValidation, syncedJuiciosList, allRosters]);
 
-  const tarjetasAprendices = tarjetasValidation?.aprendices ?? [];
+  const enrichedValidationAprendices = useMemo(
+    () => attachInasistenciasToAprendices(validation.aprendices, allInasistenciasRegistros),
+    [validation.aprendices, allInasistenciasRegistros]
+  );
+
+  const enrichedTarjetasAprendices = useMemo(
+    () =>
+      attachInasistenciasToAprendices(
+        tarjetasValidation?.aprendices ?? [],
+        allInasistenciasRegistros
+      ),
+    [tarjetasValidation?.aprendices, allInasistenciasRegistros]
+  );
+
+  const tarjetasAprendices = enrichedTarjetasAprendices;
   const tarjetasGrupos = tarjetasValidation?.grupos ?? [];
 
   const filteredAprendices = useMemo(() => {
@@ -528,18 +779,46 @@ export default function App() {
     setVisibleCardLimit(60);
   }, [searchQuery, statusFilter, grupoFilter, selectedDriveKey, dataSource, rosterFileName]);
 
+  const fichaEstadoCounts = useMemo(() => {
+    let terminadas = 0;
+    let enEjecucion = 0;
+    for (const item of fichasDisponibles) {
+      if (isFichaTerminadaPorFecha(item.estadoFicha)) terminadas++;
+      if (isFichaEnEjecucion(item.estadoFicha)) enEjecucion++;
+    }
+    return {
+      total: fichasDisponibles.length,
+      terminadas,
+      enEjecucion,
+    };
+  }, [fichasDisponibles]);
+
   const filteredFichasDrive = useMemo(() => {
     const q = fichaSearchQuery.trim().toLowerCase();
-    if (!q) return fichasDisponibles;
-    return fichasDisponibles.filter(
-      (item) =>
+    return fichasDisponibles.filter((item) => {
+      if (
+        fichaEstadoFilter === 'TERMINADA_POR_FECHA' &&
+        !isFichaTerminadaPorFecha(item.estadoFicha)
+      ) {
+        return false;
+      }
+      if (fichaEstadoFilter === 'EN_EJECUCION' && !isFichaEnEjecucion(item.estadoFicha)) {
+        return false;
+      }
+      if (!q) return true;
+      return (
         item.ficha.toLowerCase().includes(q) ||
         item.fileName.toLowerCase().includes(q) ||
         item.programa.toLowerCase().includes(q) ||
         item.modalidadFormacion.toLowerCase().includes(q) ||
-        item.fechaReporte.toLowerCase().includes(q)
-    );
-  }, [fichasDisponibles, fichaSearchQuery]);
+        item.estadoFicha.toLowerCase().includes(q) ||
+        item.fechaInicio.toLowerCase().includes(q) ||
+        item.fechaFin.toLowerCase().includes(q) ||
+        item.fechaReporte.toLowerCase().includes(q) ||
+        item.ultimaFechaJuicio.toLowerCase().includes(q)
+      );
+    });
+  }, [fichasDisponibles, fichaSearchQuery, fichaEstadoFilter]);
 
   const noAprobadosList = useMemo(() => {
     if (!validation.canShowResumen) return [];
@@ -754,6 +1033,22 @@ export default function App() {
                 Matriz de Competencias
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => selectTab('inasistencias')}
+              className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-1.5 ${
+                activeTab === 'inasistencias'
+                  ? 'border-slate-900 text-slate-900'
+                  : 'border-transparent hover:text-slate-900'
+              }`}
+            >
+              <span>Inasistencias</span>
+              {totalInasistenciasGlobal > 0 && (
+                <span className="px-1.5 py-0.5 text-[11px] font-mono tabular-nums font-semibold rounded bg-red-50 text-red-700 border border-red-200">
+                  {totalInasistenciasGlobal}
+                </span>
+              )}
+            </button>
           </nav>
 
           {/* Zone 3: Primary Upload action from previous menu */}
@@ -792,11 +1087,25 @@ export default function App() {
                 { id: 'drive', label: 'Drive' },
                 { id: 'fichas', label: 'Fichas' },
                 { id: 'matriz', label: 'Competencias' },
+                {
+                  id: 'inasistencias',
+                  label:
+                    totalInasistenciasGlobal > 0
+                      ? `Inasistencias (${totalInasistenciasGlobal})`
+                      : 'Inasistencias',
+                },
               ]
             : [
                 { id: 'tarjetas', label: 'Tarjetas' },
                 { id: 'drive', label: 'Repositorio Drive' },
                 { id: 'fichas', label: 'Fichas Drive' },
+                {
+                  id: 'inasistencias',
+                  label:
+                    totalInasistenciasGlobal > 0
+                      ? `Inasistencias (${totalInasistenciasGlobal})`
+                      : 'Inasistencias',
+                },
               ]
           ).map((t) => (
             <button
@@ -1017,6 +1326,28 @@ export default function App() {
                             </span>
                             {activeFichaInfo && (
                               <>
+                                {activeFichaInfo.estadoFicha && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="font-medium text-slate-800">
+                                      Estado Ficha: {activeFichaInfo.estadoFicha}
+                                    </span>
+                                  </>
+                                )}
+                                <span aria-hidden="true">·</span>
+                                <span className="font-medium text-slate-800">
+                                  Fecha Inicio:{' '}
+                                  <span className="font-mono tabular-nums">
+                                    {activeFichaInfo.fechaInicio || 'No registrada'}
+                                  </span>
+                                </span>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-medium text-slate-800">
+                                  Fecha Fin:{' '}
+                                  <span className="font-mono tabular-nums">
+                                    {activeFichaInfo.fechaFin || 'No registrada'}
+                                  </span>
+                                </span>
                                 <span aria-hidden="true">·</span>
                                 <span className="font-medium text-slate-800">
                                   Fecha del Reporte:{' '}
@@ -1024,6 +1355,17 @@ export default function App() {
                                     {activeFichaInfo.fechaReporte || 'No registrada'}
                                   </span>
                                 </span>
+                                {isFichaEnEjecucion(activeFichaInfo.estadoFicha) && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="font-medium text-emerald-800">
+                                      Último juicio (Col. J):{' '}
+                                      <span className="font-mono tabular-nums">
+                                        {activeFichaInfo.ultimaFechaJuicio || 'Sin registro'}
+                                      </span>
+                                    </span>
+                                  </>
+                                )}
                               </>
                             )}
                           </>
@@ -1037,6 +1379,28 @@ export default function App() {
                             {juiciosAnalysis.metadata.sheetName} · Fila{' '}
                             {juiciosAnalysis.metadata.headerRowNumber})
                           </span>
+                        )}
+                        {juiciosAnalysis?.metadata.fechaInicio && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              Fecha Inicio:{' '}
+                              <span className="font-mono tabular-nums">
+                                {juiciosAnalysis.metadata.fechaInicio}
+                              </span>
+                            </span>
+                          </>
+                        )}
+                        {juiciosAnalysis?.metadata.fechaFin && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              Fecha Fin:{' '}
+                              <span className="font-mono tabular-nums">
+                                {juiciosAnalysis.metadata.fechaFin}
+                              </span>
+                            </span>
+                          </>
                         )}
                         {juiciosAnalysis?.metadata.fechaReporte && (
                           <>
@@ -1201,7 +1565,11 @@ export default function App() {
                 <section className="space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                      Fichas y Reportes en Drive ({fichasDisponibles.length})
+                      Fichas y Reportes en Drive ({filteredFichasDrive.length}
+                      {filteredFichasDrive.length !== fichasDisponibles.length
+                        ? ` de ${fichasDisponibles.length}`
+                        : ''}
+                      )
                     </h2>
                     <div className="flex flex-wrap items-center gap-2">
                       {fichasDisponibles.length > 6 && (
@@ -1234,14 +1602,68 @@ export default function App() {
                     </div>
                   </div>
 
+                  {/* Estado de la Ficha de Caracterización Filter Bar */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-medium text-slate-500 mr-1">
+                      Estado de la Ficha:
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
+                      {(
+                        [
+                          {
+                            id: 'ALL',
+                            label: `Todas las Fichas (${fichaEstadoCounts.total})`,
+                          },
+                          {
+                            id: 'TERMINADA_POR_FECHA',
+                            label: `Terminada por fecha (${fichaEstadoCounts.terminadas})`,
+                          },
+                          {
+                            id: 'EN_EJECUCION',
+                            label: `En ejecución (${fichaEstadoCounts.enEjecucion})`,
+                          },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setFichaEstadoFilter(opt.id)}
+                          aria-pressed={fichaEstadoFilter === opt.id}
+                          className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                            fichaEstadoFilter === opt.id
+                              ? 'bg-white text-slate-900 shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
                   <div className="bg-slate-100/70 border border-slate-200 rounded-xl p-3.5 space-y-2.5">
                     {filteredFichasDrive.length === 0 ? (
-                      <div className="bg-white border border-slate-200 rounded-lg p-6 text-center text-xs text-slate-500">
-                        No se encontraron fichas que coincidan con &quot;{fichaSearchQuery}&quot;.
+                      <div className="bg-white border border-slate-200 rounded-lg p-6 text-center text-xs text-slate-500 space-y-2">
+                        <p>
+                          No se encontraron fichas que coincidan con el filtro seleccionado
+                          {fichaSearchQuery ? ` ("${fichaSearchQuery}")` : ''}.
+                        </p>
+                        {(fichaEstadoFilter !== 'ALL' || fichaSearchQuery) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFichaEstadoFilter('ALL');
+                              setFichaSearchQuery('');
+                            }}
+                            className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors cursor-pointer"
+                          >
+                            Ver todas las fichas
+                          </button>
+                        )}
                       </div>
                     ) : (
                       <div
-                        className={`grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5 max-h-[560px] pr-1.5 ${
+                        className={`grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5 max-h-[620px] pr-1.5 ${
                           filteredFichasDrive.length > 9 ? 'overflow-y-scroll' : 'overflow-y-auto'
                         }`}
                       >
@@ -1249,6 +1671,8 @@ export default function App() {
                           const isSelected =
                             selectedDriveKey === item.key ||
                             (fichasDisponibles.length === 1 && selectedDriveKey === 'ALL');
+                          const enEjecucion = isFichaEnEjecucion(item.estadoFicha);
+                          const terminada = isFichaTerminadaPorFecha(item.estadoFicha);
                           return (
                             <button
                               key={item.key}
@@ -1283,6 +1707,19 @@ export default function App() {
                                           {item.modalidadFormacion}
                                         </span>
                                       )}
+                                      {item.estadoFicha && (
+                                        <span
+                                          className={`text-[10px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded border ${
+                                            enEjecucion
+                                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                              : terminada
+                                                ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                                : 'bg-slate-100 text-slate-700 border-slate-200'
+                                          }`}
+                                        >
+                                          {item.estadoFicha}
+                                        </span>
+                                      )}
                                     </div>
                                     <div
                                       className="text-xs text-slate-500 truncate"
@@ -1307,16 +1744,40 @@ export default function App() {
                               </div>
 
                               <div className="space-y-2">
-                                <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
-                                  <span className="text-slate-600">
-                                    Fecha del Reporte:{' '}
-                                    <strong className="font-mono tabular-nums text-slate-900">
-                                      {item.fechaReporte || 'No registrada'}
-                                    </strong>
-                                  </span>
-                                  <span className="font-mono tabular-nums text-[11px] text-slate-500">
-                                    A:{item.aprobados} · NA:{item.noAprobados} · PE:{item.porEvaluar}
-                                  </span>
+                                <div className="pt-2 border-t border-slate-100 space-y-1 text-xs">
+                                  <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[11px] text-slate-600">
+                                    <span>
+                                      Fecha Inicio:{' '}
+                                      <strong className="font-mono tabular-nums text-slate-900">
+                                        {item.fechaInicio || 'No registrada'}
+                                      </strong>
+                                    </span>
+                                    <span>
+                                      Fecha Fin:{' '}
+                                      <strong className="font-mono tabular-nums text-slate-900">
+                                        {item.fechaFin || 'No registrada'}
+                                      </strong>
+                                    </span>
+                                  </div>
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="text-slate-600">
+                                      Fecha del Reporte:{' '}
+                                      <strong className="font-mono tabular-nums text-slate-900">
+                                        {item.fechaReporte || 'No registrada'}
+                                      </strong>
+                                    </span>
+                                    <span className="font-mono tabular-nums text-[11px] text-slate-500">
+                                      A:{item.aprobados} · NA:{item.noAprobados} · PE:{item.porEvaluar}
+                                    </span>
+                                  </div>
+                                  {enEjecucion && (
+                                    <div className="text-[11px] text-emerald-800 font-medium">
+                                      Último juicio subido (Col. J):{' '}
+                                      <strong className="font-mono tabular-nums text-emerald-900">
+                                        {item.ultimaFechaJuicio || 'Sin fecha registrada'}
+                                      </strong>
+                                    </div>
+                                  )}
                                 </div>
 
                                 {item.estadosAprendices.length > 0 && (
@@ -1974,13 +2435,45 @@ export default function App() {
               <CompetencyMatrix
                 competencias={validation.competencias}
                 grupos={validation.grupos}
-                aprendices={validation.aprendices}
+                aprendices={enrichedValidationAprendices}
+                inasistenciasDriveUrl={inasistenciasDriveUrl}
+                onChangeInasistenciasDriveUrl={handleChangeInasistenciasDriveUrl}
+                mainDriveUrl={driveFolderUrl}
+                isSyncingInasistencias={
+                  inasistenciasDriveUrl.trim() &&
+                  inasistenciasDriveUrl.trim() !== driveFolderUrl.trim()
+                    ? isSyncingInasistencias
+                    : isSyncing
+                }
+                inasistenciasSyncError={inasistenciasSyncError}
+                totalInasistenciasGlobal={totalInasistenciasGlobal}
+                onSyncInasistenciasDrive={() => void handleSyncInasistenciasDrive()}
+                onOpenInasistenciasTab={(filterQuery) => {
+                  setInasistenciasInitialSearch(filterQuery || '');
+                  selectTab('inasistencias');
+                }}
               />
             ) : tarjetasValidation?.canShowResumen ? (
               <CompetencyMatrix
                 competencias={tarjetasValidation.competencias}
                 grupos={tarjetasValidation.grupos}
-                aprendices={tarjetasValidation.aprendices}
+                aprendices={enrichedTarjetasAprendices}
+                inasistenciasDriveUrl={inasistenciasDriveUrl}
+                onChangeInasistenciasDriveUrl={handleChangeInasistenciasDriveUrl}
+                mainDriveUrl={driveFolderUrl}
+                isSyncingInasistencias={
+                  inasistenciasDriveUrl.trim() &&
+                  inasistenciasDriveUrl.trim() !== driveFolderUrl.trim()
+                    ? isSyncingInasistencias
+                    : isSyncing
+                }
+                inasistenciasSyncError={inasistenciasSyncError}
+                totalInasistenciasGlobal={totalInasistenciasGlobal}
+                onSyncInasistenciasDrive={() => void handleSyncInasistenciasDrive()}
+                onOpenInasistenciasTab={(filterQuery) => {
+                  setInasistenciasInitialSearch(filterQuery || '');
+                  selectTab('inasistencias');
+                }}
               />
             ) : (
               <div className="bg-white border border-slate-200 rounded-xl p-10 text-center space-y-2">
@@ -1991,6 +2484,44 @@ export default function App() {
               </div>
             )}
           </section>
+        )}
+
+        {activeTab === 'inasistencias' && (
+          <InasistenciasPanel
+            driveUrl={inasistenciasDriveUrl}
+            onChangeDriveUrl={handleChangeInasistenciasDriveUrl}
+            mainDriveUrl={driveFolderUrl}
+            isSyncing={
+              inasistenciasDriveUrl.trim() &&
+              inasistenciasDriveUrl.trim() !== driveFolderUrl.trim()
+                ? isSyncingInasistencias
+                : isSyncing
+            }
+            syncStatusText={
+              inasistenciasDriveUrl.trim() &&
+              inasistenciasDriveUrl.trim() !== driveFolderUrl.trim()
+                ? inasistenciasSyncStatus
+                : syncStatusText
+            }
+            syncError={inasistenciasSyncError || driveError}
+            requiresPrivateAuth={
+              inasistenciasDriveUrl.trim() &&
+              inasistenciasDriveUrl.trim() !== driveFolderUrl.trim()
+                ? inasistenciasRequiresAuth
+                : requiresPrivateAuth
+            }
+            onSyncDrive={() => void handleSyncInasistenciasDrive()}
+            onUploadLocalFile={(file) => void handleLocalInasistenciasFile(file)}
+            registros={allInasistenciasRegistros}
+            aprendices={
+              enrichedValidationAprendices.length > 0
+                ? enrichedValidationAprendices
+                : enrichedTarjetasAprendices
+            }
+            sourceFiles={inasistenciasSourceSummaries}
+            initialSearchQuery={inasistenciasInitialSearch}
+            onClearInitialSearch={() => setInasistenciasInitialSearch('')}
+          />
         )}
 
       </main>
